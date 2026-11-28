@@ -24,13 +24,14 @@ bool TextHD::init(const std::string& dir) {
     return read_glyphs(f, 0);
 }
 
-bool TextHD::add(const std::string& dir) {
+bool TextHD::add(const std::string& dir, int max_height) {
     int w = 0, h = 0;
     std::vector<uint8_t> rgba;
     FILE* f = fopen((dir + "/glyphs.txt").c_str(), "r");
     if (!f) return false;
-    if (atlas_w == 0 || !png_load(dir + "/atlas.png", w, h, rgba) || w != atlas_w) {
-        fprintf(stderr, "[text] could not add %s (no atlas, or not %d wide)\n", dir.c_str(), atlas_w);
+    if (atlas_w == 0 || !png_load(dir + "/atlas.png", w, h, rgba) || w != atlas_w || atlas_h + h > max_height) {
+        fprintf(stderr, "[text] could not add %s (no atlas, not %d wide, or %d high with the rest: the GPU allows %d)\n",
+                dir.c_str(), atlas_w, atlas_h + h, max_height);
         fclose(f);
         return false;
     }

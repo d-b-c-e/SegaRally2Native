@@ -123,7 +123,9 @@ void find_text(const uint8_t* vram, const TextHD& text, const uint32_t* scroll, 
     static Seen seen[CX * CY];
     for (Seen& s : seen) s = Seen{};
     // ... and for the 8 bpp blocks, the hash of that tile's pixels (0: none)
-    struct Seen8 { uint64_t hash = 0; uint32_t e = 0; int8_t layer = -1, pair = 0; };
+    // (single: the tile is a glyph of its own too, which a block takes over: 11th's first 1 is also a time's digit.
+    // Wheelkit, modified version, not upstream's)
+    struct Seen8 { uint64_t hash = 0; uint32_t e = 0; int8_t layer = -1, pair = 0; bool single = false; };
     static Seen8 seen8[CX * CY];
     for (Seen8& s : seen8) s = Seen8{};
     auto colour_of = [&](uint32_t e, int pair, uint32_t nibble) {
@@ -182,6 +184,8 @@ void find_text(const uint8_t* vram, const TextHD& text, const uint32_t* scroll, 
                         seen8[cy * CX + cx] = Seen8{fnv1a_bytes(bytes, 64), e, int8_t(layer), int8_t(pair)};
                     break;
                 }
+                if (!four_bpp && !text.groups8.empty())
+                    seen8[cy * CX + cx] = Seen8{fnv1a_bytes(bytes, 64), e, int8_t(layer), int8_t(pair), true};
                 found = int8_t(layer);
                 uint32_t* c = cells + (cy * CX + cx) * TextHD::CELL_TEXELS;
                 const uint32_t bank = e & (four_bpp ? 0x7FF0u : 0x7F00u);
@@ -234,7 +238,7 @@ void find_text(const uint8_t* vram, const TextHD& text, const uint32_t* scroll, 
             bool match = true;
             for (int k = 0; k < gr.w * gr.h && match; k++) {
                 int j = (cy + k / gr.w) * CX + cx + k % gr.w;
-                match = text_layer[j] < 0 && seen8[j].hash == gr.hash[k];
+                match = (text_layer[j] < 0 || seen8[j].single) && seen8[j].hash == gr.hash[k];
             }
             if (!match) continue;
             const uint32_t bank = anchor.e & 0x7F00u;
@@ -244,6 +248,7 @@ void find_text(const uint8_t* vram, const TextHD& text, const uint32_t* scroll, 
             for (int k = 0; k < gr.w * gr.h; k++) {
                 int j = (cy + k / gr.w) * CX + cx + k % gr.w;
                 text_layer[j] = anchor.layer;
+                seen8[j].single = false;
                 uint32_t* c = cells + j * TextHD::CELL_TEXELS;
                 c[0] = 0xFF000000u | uint32_t(gr.slot[k] & 0xFF) << 16 | uint32_t(gr.slot[k] >> 8) << 8;
                 c[1] = colour(gr.top);

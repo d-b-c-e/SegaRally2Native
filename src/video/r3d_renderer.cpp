@@ -178,6 +178,7 @@ bool R3DRenderer::init(VkPresenter& vk, float supersample, int msaa, int aniso, 
     // Highest supported MSAA level not above the requested one
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(vk.gpu(), &props);
+    max_image_2d_ = props.limits.maxImageDimension2D;
     VkSampleCountFlags counts = props.limits.framebufferColorSampleCounts & props.limits.framebufferDepthSampleCounts &
                                  props.limits.framebufferStencilSampleCounts;
     samples_ = VK_SAMPLE_COUNT_1_BIT;

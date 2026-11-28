@@ -63,6 +63,7 @@ public:
     // High-resolution text: the glyph atlas (once) and, with every set_layers,
     // the text cells (TextHD::CELLS_X x CELLS_Y x CELL_TEXELS BGRA texels)
     void set_text_atlas(const TextHD& text);
+    uint32_t max_image_2d() const { return max_image_2d_; }
     void set_text_cells(const uint32_t* cells);
     void upload_texture_rows(const std::vector<uint16_t>& rows, int y0, int y1);
     // Texture pack images, uploaded with a full mip chain into their slots
@@ -255,6 +256,7 @@ private:
     };
     VkQueryPool gpu_times_ = VK_NULL_HANDLE;
     float timestamp_period_ = 1;
+    uint32_t max_image_2d_ = 4096;   // the GPU's largest 2D image (Wheelkit: whether the redrawn letters' atlas fits)
     double gpu_sum_[GPU_MARKS] = {};   // ms of the pass that ends at each mark, summed
     int gpu_frames_ = 0;
     bool gpu_pending_ = false;

@@ -509,8 +509,11 @@ int main(int argc, char** argv) {
     TextHD text;   // menus, captions and score drawn from vector fonts
     if ((g_opt.menu || !g_opt.classic_hud) && text.init("textures/text")) {
         // Wheelkit: the arcade screens' letters (RANKING, INSERT COIN, the cars' specifications), Redrawn letters option
-        if (const char* more = wheelkit_text_more())
-            printf("[text] %s: %s\n", more, text.add(more) ? "added" : "NOT added");
+        if (const char* more = wheelkit_text_more()) {
+            const bool added = text.add(more, int(renderer.max_image_2d()));
+            printf("[text] %s: %s\n", more, added ? "added" : "NOT added");
+            if (!added) wheelkit_note("sega-rally-2: redrawn letters: NOT added (their atlas is taller than the GPU's largest image)");
+        }
         renderer.set_text_atlas(text);
     }
     std::atomic<bool> capture_2d{false};   // F12 / --shot: the next 2D composition is saved

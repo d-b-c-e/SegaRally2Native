@@ -55,7 +55,7 @@ public:
     bool init(const std::string& dir);
     // Adds another folder's glyphs (its atlas below this one's, its slots moved by as many): Wheelkit's letters of
     // the arcade's screens (textures/text_wheelkit, the Redrawn letters option). Modified version, not upstream's
-    bool add(const std::string& dir);
+    bool add(const std::string& dir, int max_height = 1 << 30);   // not added when the atlas would be taller
     bool empty() const { return count_ == 0 && groups.empty() && groups8.empty(); }
     // Glyph for a 4 bpp pattern, if its pixels in `vram` are the expected ones
     const Glyph* find(uint32_t pattern, const uint8_t* vram) const;

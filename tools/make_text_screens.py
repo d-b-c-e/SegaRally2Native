@@ -11,7 +11,8 @@ palette entries of the tile's bank, read from the original pixels.
 
 Usage: python tools/make_text_screens.py <snapshot folder> [--preview out/text_screens.png]
 The snapshots (F9 or LW_SNAP_AT=frame,every,count, out/snap/snap_<frame>.bin) are named in GLYPHS below; the ranking's
-names and times were set with SR2_POKE (every letter and digit on screen once). Needs Pillow and numpy.
+names and times were set with SR2_POKE (every letter and digit on screen once); snap_9000 to 9109 (every car's
+specifications, CREDIT 1 to 9) are made from two of them by tools/make_screen_snaps.py. Needs Pillow and numpy.
 """
 import os
 import struct
@@ -304,7 +305,20 @@ for g in GLYPHS:
         return out
 
     if s.get("words"):   # word by word, each stretched over its own ink
-        boxes = [(t, b, (b0[1], b0[3]), None) for t0, b0 in boxes for t, b in word_boxes(t0, *b0)]
+        split = []
+        for t0, b0 in boxes:
+            # one size for the line (Wheelkit 0.5.20: each word was as tall as its own ink, "1230kg" smaller than
+            # "WEIGHT:"): its capitals' top and baseline, the rows where the ink is dense (descenders, and the rows a
+            # cut between touching lines leaves, are not)
+            x0_, y0_, x1_, y1_ = b0
+            dens = body[y0_:y1_, x0_:x1_].sum(axis=1)
+            rows_ = np.nonzero(dens >= 0.35 * dens.max())[0]
+            size = (int(rows_.max() + 1 - rows_.min()), int(y0_ + rows_.max() + 1))
+            split += [(t, b, (b0[1], b0[3]), size) for t, b in word_boxes(t0, *b0)]
+        # and one capital height for all the lines (the original's is one font size)
+        heights = sorted(ls[0] for _, _, _, ls in split)
+        cap_all = heights[len(heights) // 2]
+        boxes = [(t, b, l, ("stretch", cap_all, ls[1])) for t, b, l, ls in split]
     elif s.get("letters"):   # word by word, and letter by letter where the letters stand apart in the original
         split = []
         for t0, b0 in boxes:
@@ -322,7 +336,14 @@ for g in GLYPHS:
         boxes = [(t, b, (b[1], b[3]), None) for t, b in boxes]
     for t, (x0, y0, x1, y1), (ly0, ly1), line_size in boxes:
         bw, bh = int((x1 - x0) * K), int((y1 - y0) * K)
-        if (s["fit"] == "set" and t not in s.get("boxed", "")) or line_size:
+        if line_size and line_size[0] == "stretch":   # the line's size, on its baseline, stretched to the word's width
+            probe = load_font(s, 1000)
+            cap = -probe.getbbox("H", anchor="ls")[1] / 1000.0
+            a, box, origin = ink(s, t, line_size[1] * K / cap)
+            gl = stretch(a[box[1]:box[3], box[0]:box[2]], bw, box[3] - box[1])
+            gx = int((PAD + x0) * K)
+            gy = int((PAD * K) + line_size[2] * K - (origin[1] - box[1]))
+        elif (s["fit"] == "set" and t not in s.get("boxed", "")) or line_size:
             # one capital height (for the set, or the line); the letter centred on the original's, on the baseline
             probe = load_font(s, 1000)
             cap = -probe.getbbox("H", anchor="ls")[1] / 1000.0
@@ -366,6 +387,7 @@ for g in GLYPHS:
     Wd, Hd = W // SS, H // SS
     letter = canvas.reshape(Hd, SS, Wd, SS).mean(axis=(1, 3))
     gr = grad.reshape(Hd, SS, Wd, SS).mean(axis=(1, 3))
+    gr[letter * 255 < 0.5] = 0   # the gradient only colours the letters: none where there is none (cells left empty share a slot)
     if s["edge"] == "outline":
         e = dilate(letter, s.get("outline", 0.85) * SCALE)
     else:
@@ -419,29 +441,34 @@ for line in open("textures/text/glyphs.txt"):
     if p and p[0] == "B":
         known.add(int(p[2], 16))
 order = [k for k in order if k not in known]
-rows = (len(order) + sum(len(b[3]) for b in blocks) + COLS - 1) // COLS
+# One slot per different picture: a block's cells that its letters leave empty (and any other picture drawn twice) share one
+slot_of, pictures = {}, []
+def slot_for(t):
+    key = t.tobytes()
+    if key not in slot_of:
+        slot_of[key] = len(pictures)
+        pictures.append(t)
+    return slot_of[key]
+b_slots = [slot_for(entries[key][1]) for key in order]
+g_slots = [[slot_for(t) for _, t in cells_] for _, _, _, cells_ in blocks]
+rows = (len(pictures) + COLS - 1) // COLS
 atlas = np.zeros((rows * SLOT, COLS * SLOT, 4), np.uint8)
 atlas[..., 3] = 255
+for slot, t in enumerate(pictures):
+    sy, sx = divmod(slot, COLS)
+    atlas[sy * SLOT:(sy + 1) * SLOT, sx * SLOT:(sx + 1) * SLOT, :3] = t
 os.makedirs(OUT, exist_ok=True)
 with open(os.path.join(OUT, "glyphs.txt"), "w") as f:
     f.write("# Wheelkit (modified version, not upstream's): the arcade screens' letters, tools/make_text_screens.py\n")
     f.write("# B pattern hash slot top bottom edge (8 bpp, slots after upstream's atlas: TextHD::add)\n")
-    for slot, key in enumerate(order):
+    for key, slot in zip(order, b_slots):
         p, t, rl = entries[key]
-        sy, sx = divmod(slot, COLS)
-        atlas[sy * SLOT:(sy + 1) * SLOT, sx * SLOT:(sx + 1) * SLOT, :3] = t
         f.write(f"B {p:04x} {key:016x} {slot} {rl[0]:x} {rl[1]:x} {rl[2]:x}\n")
-    slot = len(order)
-    for w, h, rl, cells_ in blocks:   # G8 width height top bottom edge, then hash:slot per cell (hash 0: empty)
-        parts = []
-        for hh, t in cells_:
-            sy, sx = divmod(slot, COLS)
-            atlas[sy * SLOT:(sy + 1) * SLOT, sx * SLOT:(sx + 1) * SLOT, :3] = t
-            parts.append(f"{hh:016x}:{slot}")
-            slot += 1
+    for (w, h, rl, cells_), slots in zip(blocks, g_slots):   # G8 width height top bottom edge, then hash:slot per cell (hash 0: empty)
+        parts = [f"{hh:016x}:{slot}" for (hh, _), slot in zip(cells_, slots)]
         f.write(f"G8 {w} {h} {rl[0]:x} {rl[1]:x} {rl[2]:x} " + " ".join(parts) + "\n")
 Image.fromarray(atlas, "RGBA").save(os.path.join(OUT, "atlas.png"))
-print(f"{OUT}/atlas.png: {len(order)} tiles ({dupes} shared), {len(blocks)} blocks, {COLS * SLOT}x{rows * SLOT}")
+print(f"{OUT}/atlas.png: {len(order)} tiles ({dupes} shared), {len(blocks)} blocks, {len(pictures)} pictures, {COLS * SLOT}x{rows * SLOT}")
 
 if preview:
     lines = []

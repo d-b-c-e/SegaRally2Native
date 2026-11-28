@@ -28,7 +28,7 @@ namespace {
 WK_FUNCTIONS(X)
 #undef X
 
-constexpr const char* VERSION = "0.5.19-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
+constexpr const char* VERSION = "0.5.20-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
 // The drive board's full torque (0x40 from the centre) as a part of the wheel's own maximum, at Steering strength 50.
 // Set against art of rally's held corner at turn-in (0.22 to 0.25): at 0.4 SEGA Rally 2's read 0.13 to 0.17 (2026-11-14)
 constexpr float FORCE_SCALE = 0.6f;
@@ -146,16 +146,18 @@ bool wheelkit_start() {
 // 2D screens and the HUD stay in the middle
 void wheelkit_display(float& aspect, bool& hud_centre, bool& pixel_2d) {
     if (!g_on) return;
-    // Pixel art (the app's Game options, save\wheelkit.ini [Options] pixelArt): sharp = upstream's --pixel2d, the
-    // arcade's pictures and letters as even square pixels; smoothed (or none) = upstream's xBR
+    // Pixel art (the app's Game options, save\wheelkit.ini [Options] pixelArt): sharp (the default, decision 0091 C) =
+    // upstream's --pixel2d, the arcade's pictures and letters as even square pixels; smoothed = upstream's xBR
     char art[16] = {};
-    if (p_wk_settings_get("Options", "pixelArt", art, sizeof art) && !_stricmp(art, "sharp")) pixel_2d = true;
+    if (!p_wk_settings_get("Options", "pixelArt", art, sizeof art) || _stricmp(art, "smoothed")) pixel_2d = true;
     p_wk_log(pixel_2d ? "sega-rally-2: pixel art: sharp square pixels (the arcade's own pixels, no xBR)"
                       : "sega-rally-2: pixel art: smoothed (xBR)");
-    // Redrawn letters (test): the arcade screens' letters drawn from a font (textures/text_wheelkit)
+    // Redrawn letters (on unless [Options] redrawnText = 0; decision 0091 C): the arcade screens' letters drawn from a
+    // font (textures/text_wheelkit)
     char redrawn[8] = {};
-    g_redrawn_text = p_wk_settings_get("Options", "redrawnText", redrawn, sizeof redrawn) && redrawn[0] == '1';
-    if (g_redrawn_text) p_wk_log("sega-rally-2: redrawn letters: on (textures/text_wheelkit added to the port's text)");
+    g_redrawn_text = !(p_wk_settings_get("Options", "redrawnText", redrawn, sizeof redrawn) && redrawn[0] == '0');
+    p_wk_log(g_redrawn_text ? "sega-rally-2: redrawn letters: on (textures/text_wheelkit added to the port's text)"
+                            : "sega-rally-2: redrawn letters: off");
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);   // the layout is in real pixels
     g_screens.size = sizeof g_screens;
     if (!p_wk_triples_get(&g_screens)) g_screens.span = 0;
