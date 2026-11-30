@@ -287,8 +287,7 @@ void console_prompt() {
 int main(int argc, char** argv) {
     attach_parent_console();
     setvbuf(stdout, nullptr, _IONBF, 0);   // keep logs even if the process dies
-    // The menus (and the settings they save) are left out of test runs, so
-    // those always start from the same defaults
+    // Arcade-only runs skip the menus and keep the test defaults for the display and controls.
     g_opt.menu = !options_disable_menu(argc, argv);
     FrontendSettings ini;
     bool aa_auto = false;   // the first run: the anti-aliasing chosen for the GPU and the screen (nvidia_card above)
@@ -299,6 +298,14 @@ int main(int argc, char** argv) {
         options_from_settings(g_opt, ini);
         g_pad_rumble = ini.vibration;
     }
+#ifdef SR2_WHEELKIT
+    else {   // Start directly in the arcade with the same difficulty the owner chose in the menu.
+        FrontendSettings saved;
+        saved.difficulty = -1;   // no saved choice: use the cabinet's EEPROM
+        saved.load("save/settings.ini");
+        g_opt.difficulty = saved.difficulty;
+    }
+#endif
     int exit_code = 0;
     if (!parse_options(g_opt, argc, argv, nullptr, exit_code)) return exit_code;
     for (int i = 1; i < argc; i++)   // chosen on the command line instead

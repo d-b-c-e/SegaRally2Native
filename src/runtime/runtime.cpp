@@ -1294,12 +1294,29 @@ void rt_event(Ctx& c) {
                 // (into 0x22CF18) and picks the time table's row with it. Only the RAM copy:
                 // the EEPROM keeps the operator's own setting
                 const int d = g_opt.difficulty;
+                constexpr uint32_t kSettings = 0x4A9D18, kMask = 0x00380000;
                 if (d >= 0 && d <= 4) {
-                    constexpr uint32_t kSettings = 0x4A9D18, kMask = 0x00380000;
                     uint32_t w = rd32(kSettings);
                     uint32_t want = (w & ~kMask) | (uint32_t(d) << 19);
                     if (w != want) wr32(kSettings, want);
                 }
+#ifdef SR2_WHEELKIT
+                // The new credit must have picked the same time table as the operator settings.
+                static bool checked_credit = false;
+                if (in_attract() || rd32(SR2_SELECT_STEP) != 17) checked_credit = false;
+                else if (!checked_credit && wheelkit_on() && rd32(SR2_CLOCK_STATE) == 2) {
+                    checked_credit = true;
+                    const int arcade = int((rd32(kSettings) & kMask) >> 19);
+                    const int latched = int(rd32(0x22CF18));
+                    const int requested = d >= 0 && d <= 4 ? d : arcade;
+                    char line[160];
+                    snprintf(line, sizeof line,
+                             "sega-rally-2: difficulty %s: requested=%d arcade=%d credit=%d",
+                             arcade <= 4 && requested == arcade && arcade == latched ? "verified" : "mismatch",
+                             requested, arcade, latched);
+                    wheelkit_note(line);
+                }
+#endif
             }
             {   // SR2_POKE=ADDR=VALUE[@FROM[-TO]],...: a RAM word written every frame (from that frame on, or
                 // up to TO; finding the game's state, testing the achievements)
