@@ -28,7 +28,7 @@ namespace {
 WK_FUNCTIONS(X)
 #undef X
 
-constexpr const char* VERSION = "0.5.20-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
+constexpr const char* VERSION = "0.5.21-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
 // The drive board's full torque (0x40 from the centre) as a part of the wheel's own maximum, at Steering strength 50.
 // Set against art of rally's held corner at turn-in (0.22 to 0.25): at 0.4 SEGA Rally 2's read 0.13 to 0.17 (2026-11-14)
 constexpr float FORCE_SCALE = 0.6f;
@@ -48,6 +48,8 @@ unsigned g_frames = 0;
 // Game RAM (docs/game_ram.md)
 constexpr uint32_t SEQUENCE = 0x22D618, SELECT_STEP = 0x22435C, RACE_RESULT = 0x22D630, RACE_TIME = 0x22D080;
 constexpr uint32_t SPEED = 0x22F3A8, HUD_GEAR = 0x13AB80, HUD_LAP = 0x13AB94, HUD_POSITION = 0x13AB74, TRANSMISSION = 0x224334;
+// Upstream telemetry (353fbf4): the engine speed before needle smoothing and the player actor's world XYZ in metres.
+constexpr uint32_t ENGINE_RPM = 0x22F364, PLAYER_CAR = 0x2242B0;
 constexpr uint32_t VIEW = 0x2244EC;   // VIEW CHANGE: 4 the first view, 5 the other (found by RAM dumps around presses; byte)
 // The view last driven in comes back at a race's start (STD-107): the runtime's ViewRestore over the cabinet's two views,
 // asked by a press of VIEW CHANGE; the last one kept in save\wheelkit.ini [Cameras] Last.
@@ -83,6 +85,24 @@ void controls_status(const wk_input& s) {
 }
 
 int adc(float v) { return std::clamp(int(std::lround(v)), 0, 255); }
+
+void read_engine_and_position(wk_car& car) {
+    if (!car.race_on) return;
+
+    const float rpm = std::bit_cast<float>(rd32(ENGINE_RPM));
+    if (std::isfinite(rpm) && rpm >= 0.0f) car.rpm = rpm;
+
+    const uint32_t player = rd32(PLAYER_CAR);
+    if (player == 0 || player > RAM_SIZE - sizeof car.position || player % sizeof(float) != 0) return;
+    const float x = std::bit_cast<float>(rd32(player));
+    const float y = std::bit_cast<float>(rd32(player + 4));
+    const float z = std::bit_cast<float>(rd32(player + 8));
+    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+        car.position[0] = x;
+        car.position[1] = y;
+        car.position[2] = z;
+    }
+}
 
 }  // namespace
 
@@ -422,7 +442,8 @@ void wheelkit_game_frame() {
     car.race_time = float(rd32(RACE_TIME)) / 6000.0f;
     car.lap = int(rd32(HUD_LAP)) + 1;
     car.race_position = int(rd32(HUD_POSITION)) + 1;
-    p_wk_telemetry_frame(&car);   // the engine speed is not found in the game's RAM yet: sent as 0
+    read_engine_and_position(car);
+    p_wk_telemetry_frame(&car);
     // The log: the select screens' steps, and once a second for two minutes of racing what was sent and the cabinet's
     // controls the game read (a test run reads the wheel's effect back from these lines)
     static int step = -1, steps = 0, race_frames = 0;
