@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -12,6 +13,7 @@
 #include "../video/vk_presenter.h"
 #include "inputs.h"
 #include "ppc_rt.h"
+#include "stats.h"
 #include "wheelkit.h"
 #include "wheelkit_model3.h"
 #include "proxy/dbce_proxy_side_black.hpp"   // the runtime's black side screens (header only)
@@ -43,6 +45,8 @@ std::atomic<unsigned long long> g_world_at{0};   // when the 3D world was last d
 std::atomic<unsigned long long> g_world_since{0};   // since when it has been drawn without a gap
 std::atomic<int> g_profile_box{WK_TRANSMISSION_UNKNOWN};   // the rig profile's Transmission (window thread)
 wk_model3_servo g_servo;           // game thread only
+std::atomic<int> g_countdown_speed{100};
+int g_countdown_credit = 0;        // game thread only, hundredths of one tick
 unsigned g_frames = 0;
 
 // Game RAM (docs/game_ram.md)
@@ -50,6 +54,8 @@ constexpr uint32_t SEQUENCE = 0x22D618, SELECT_STEP = 0x22435C, RACE_RESULT = 0x
 constexpr uint32_t SPEED = 0x22F3A8, HUD_GEAR = 0x13AB80, HUD_LAP = 0x13AB94, HUD_POSITION = 0x13AB74, TRANSMISSION = 0x224334;
 // Upstream telemetry (353fbf4): the engine speed before needle smoothing and the player actor's world XYZ in metres.
 constexpr uint32_t ENGINE_RPM = 0x22F364, PLAYER_CAR = 0x2242B0;
+constexpr uint32_t PHASE = 0x22D624, CLOCK_STATE = 0x22CF84;
+constexpr char COUNTDOWN_ROW[] = "controls.countdownSpeed";
 constexpr uint32_t VIEW = 0x2244EC;   // VIEW CHANGE: 4 the first view, 5 the other (found by RAM dumps around presses; byte)
 // The view last driven in comes back at a race's start (STD-107): the runtime's ViewRestore over the cabinet's two views,
 // asked by a press of VIEW CHANGE; the last one kept in save\wheelkit.ini [Cameras] Last.
@@ -62,7 +68,8 @@ std::atomic<unsigned long long> g_camera_at{0};        // the last press of VIEW
 // The F6 panel's pages (the runtime owns the force and Steering strength rows). Screens and telemetry follow the
 // rig profile Wheelkit writes into save\wheelkit.ini ([Triple] Screens, [Telemetry] Enabled): no row for them
 constexpr char PAGES[] = R"({"settings":{"product":"SEGA Rally 2","version":"%s","keys":"F6 settings, F8 force feedback off","pages":{
-"controls":[{"id":"controls.profile","kind":"status","label":"Wheel profile","text":"No wheel set up"}],
+"controls":[{"id":"controls.profile","kind":"status","label":"Wheel profile","text":"No wheel set up"},
+{"id":"controls.countdownSpeed","kind":"percent","label":"Countdown speed","default":100,"help":"100%% is the arcade rate (1.0x). 50%% is half speed, 25%% is quarter speed, and 0%% stops the countdown. Lap timing and checkpoint bonuses use their usual rates."}],
 "ffb":[{"id":"ffb.status","kind":"status","text":"Off"},
 {"id":"ffb.enabled","kind":"toggle","label":"Force feedback","default":true,"help":"The arcade cabinet's own force. F8 turns it off."},
 {"id":"ffb.steering","kind":"percent","label":"Steering strength","default":50,"help":"50%% is the tuned strength; 100%% doubles it."}],
@@ -149,7 +156,19 @@ bool wheelkit_start() {
     char pages[sizeof PAGES + 32];
     int length = snprintf(pages, sizeof pages, PAGES, VERSION);
     g_panel = p_wk_panel_configure(pages, size_t(length)) != 0;
-    if (g_panel) p_wk_panel_set_text("help.runtime", p_wk_runtime_version(), WK_TONE_NORMAL);
+    g_countdown_speed = 100;
+    if (g_panel) {
+        p_wk_panel_set_text("help.runtime", p_wk_runtime_version(), WK_TONE_NORMAL);
+        char saved[16] = {};
+        if (p_wk_settings_get("Options", "countdownSpeed", saved, sizeof saved)) {
+            int speed = 100;
+            const auto end = saved + std::strlen(saved);
+            const auto result = std::from_chars(saved, end, speed);
+            if (result.ec == std::errc{} && result.ptr == end && speed >= 0 && speed <= 100)
+                g_countdown_speed = speed;
+        }
+        p_wk_panel_set_number(COUNTDOWN_ROW, g_countdown_speed.load());
+    }
     static const wk_camera_view VIEWS[] = {{"Bumper", "Bumper", 1}, {"Chase", "Chase", 0}};   // the cabinet's two views
     p_wk_cameras_configure(VIEWS, 2);
     char last[32] = {}, line[160];
@@ -286,7 +305,14 @@ bool wheelkit_controls(Inputs& in, bool driving) {
     if (!g_on) return false;
     wk_panel_event e{};
     e.size = sizeof e;
-    while (g_panel && p_wk_panel_poll_event(&e)) {}   // every row is the runtime's own: polling lets it handle them
+    while (g_panel && p_wk_panel_poll_event(&e)) {
+        if (e.type != WK_PANEL_CHANGED || std::strcmp(e.id, COUNTDOWN_ROW) != 0 || !std::isfinite(e.number)) continue;
+        const int speed = int(std::lround(std::clamp(e.number, 0.0, 100.0)));
+        g_countdown_speed = speed;
+        const std::string saved = std::to_string(speed);
+        if (!p_wk_settings_set("Options", "countdownSpeed", saved.c_str()))
+            p_wk_panel_toast("Couldn't save countdown speed", "The change lasts until you quit.", 0);
+    }
     static int tick = 0;
     if (g_panel && tick++ % 30 == 0) {
         wk_ffb_status st{};
@@ -354,6 +380,7 @@ void wheelkit_motor(int reg, int value) {
 }
 
 void wheelkit_game_frame() {
+    if (g_countdown_credit && rd32(CLOCK_STATE) != 2) g_countdown_credit = 0;
     g_frames++;
     if (!g_on) return;
     // The board's torque and spring as one force, a little smoothed (the game's torque steps every frame)
@@ -459,6 +486,21 @@ void wheelkit_game_frame() {
                  int(g_inputs.brake), int(g_inputs.gear), force, car.yaw * 57.29578f);
         p_wk_log(line);
     }
+}
+
+bool wheelkit_countdown_tick() {
+    const int speed = g_countdown_speed.load();
+    if (!g_on || speed == 100 || rd32(SEQUENCE) != 1 || rd32(PHASE) != 1 || rd32(CLOCK_STATE) != 2) {
+        g_countdown_credit = 0;
+        return true;
+    }
+    g_countdown_credit += speed;
+    if (g_countdown_credit >= 100) {
+        g_countdown_credit -= 100;
+        return true;
+    }
+    stats_game_cheated();
+    return false;
 }
 
 void wheelkit_stop() {

@@ -107,6 +107,12 @@ class FuncGen:
     # ---- generation ----
     def generate(self):
         out = []
+        # Wheelkit's countdown assist, for the stock srally2 clock routine.
+        # Require the exact decrement store and warning branch before adding either hook.
+        countdown = self.entry == 0x3EE6C and all(
+            addr in self.body and self.body[addr].word == word
+            for addr, word in ((0x3EF70, 0x900A0074), (0x3EFB0, 0x40860018))
+        )
         addrs = sorted(self.body)
         code = {}
         for a in addrs:
@@ -114,6 +120,8 @@ class FuncGen:
         # The labels in use are now known
         out.append(f"void fn_{self.entry:08X}(Ctx& c) {{")
         out.append(f"    ENTER(0x{self.entry:08X});")
+        if countdown:
+            out.extend(("#ifdef SR2_WHEELKIT", "    bool held_countdown = false;", "#endif"))
         # The body is emitted in address order, but it may contain code below
         # the entry point (shared tails reached by branches): jump to the entry.
         if addrs and addrs[0] != self.entry:
@@ -134,6 +142,16 @@ class FuncGen:
                 out.append(f"    c.cycles += {pending};")
                 pending = 0
             out.append(f"    /* {a:08X} {ins.text()} */")
+            if countdown and a == 0x3EF70:
+                out.extend(("#ifdef SR2_WHEELKIT",
+                            "    held_countdown = !wheelkit_countdown_tick();",
+                            "    if (!held_countdown)",
+                            "#endif"))
+            if countdown and a == 0x3EFB0:
+                # A held frame must not repeat the last-five-seconds beep.
+                out.extend(("#ifdef SR2_WHEELKIT",
+                            "    if (held_countdown) goto L_0003EFC8;",
+                            "#endif"))
             for s in stmts:
                 out.append("    " + s)
             nxt = (a + 4) & 0xFFFFFFFF   # wrap at the top of the address space
@@ -472,6 +490,8 @@ def main():
         chunk = entries[k:k + FUNCS_PER_FILE]
         name = f"fn_{k // FUNCS_PER_FILE:03d}.cpp"
         lines = ['#include "fns.h"', ""]
+        if 0x3EE6C in chunk:
+            lines[1:1] = ["#ifdef SR2_WHEELKIT", '#include "wheelkit_host.h"', "#endif"]
         for e in chunk:
             g = FuncGen(mem, entry_set, d["jumptables"], e)
             code = g.generate()

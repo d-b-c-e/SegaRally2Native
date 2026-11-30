@@ -44,6 +44,8 @@ void wheelkit_frame(const VkPresenter& vk, void* cmd, void* view, unsigned width
 // `reg` (ports 0x2E and 0x2A), and every vblank: the force and telemetry
 void wheelkit_motor(int reg, int value);
 void wheelkit_game_frame();
+// Game thread, at the arcade timer's one-frame decrement.
+bool wheelkit_countdown_tick();
 void wheelkit_stop();
 #else
 inline bool wheelkit_start() { return false; }
