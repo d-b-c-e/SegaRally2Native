@@ -440,14 +440,14 @@ void VkPresenter::run_once(const std::function<void(VkCommandBuffer)>& fn) {
     vkFreeCommandBuffers(device_, pool_, 1, &cmd);
 }
 
-void VkPresenter::frame(const RecordFn& record) {
-    if (!device_) return;
+bool VkPresenter::frame(const RecordFn& record) {
+    if (!device_) return false;
     if (resized_) {
         vkDeviceWaitIdle(device_);
-        if (!create_swapchain()) { Sleep(16); return; }
+        if (!create_swapchain()) { Sleep(16); return false; }
         resized_ = false;
     }
-    if (!swapchain_) return;
+    if (!swapchain_) return false;
 
     double t0 = seconds();
     vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX);
@@ -461,7 +461,7 @@ void VkPresenter::frame(const RecordFn& record) {
     double t_fence = seconds();
     uint32_t index = 0;
     VkResult r = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, acquired_, VK_NULL_HANDLE, &index);
-    if (r == VK_ERROR_OUT_OF_DATE_KHR) { resized_ = true; return; }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR) { resized_ = true; return false; }
     vkResetFences(device_, 1, &fence_);
     double t1 = seconds();
 
@@ -574,6 +574,7 @@ void VkPresenter::frame(const RecordFn& record) {
         vkUnmapMemory(device_, capture_memory_);
         capture_path_.clear();
     }
+    return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }
 
 bool VkPresenter::wait_present(uint64_t id, uint64_t timeout_ns) {

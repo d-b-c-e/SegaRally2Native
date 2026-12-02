@@ -29,8 +29,8 @@ public:
     // Processes window messages; returns false once it is closed
     bool pump();
     // Records and presents a frame with vsync. The image arrives in
-    // COLOR_ATTACHMENT_OPTIMAL and must be left that way when done.
-    void frame(const RecordFn& record);
+    // COLOR_ATTACHMENT_OPTIMAL and must be left that way when done. True if the present was queued.
+    bool frame(const RecordFn& record);
 
     std::string device_name() const { return device_name_; }
     // The device has ray queries and acceleration structures (ray traced effects)

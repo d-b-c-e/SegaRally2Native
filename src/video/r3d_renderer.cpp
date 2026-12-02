@@ -1900,6 +1900,12 @@ void R3DRenderer::record_dlaa(const Frame& f) {
     }
 }
 
+bool R3DRenderer::has_full_world() const {
+    return scene_ && std::any_of(scene_->viewports.begin(), scene_->viewports.end(), [](const R3DViewport& v) {
+        return v.world && v.x <= 0.5f && v.w >= SCREEN_W - 0.5f && (v.opaque_count || v.trans_count);
+    });
+}
+
 // The composition's push constants for this frame
 // The race HUD goes to the corners while its rev counter is on
 // screen: the needle is 3D, in a small viewport at the bottom left (16, 272,

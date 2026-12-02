@@ -1,6 +1,7 @@
 // The Wheelkit runtime's loader and call sites (wheelkit_host.h). NOT part of
 // upstream SegaRally2Native (snicolast): a modified version's addition.
 #include "wheelkit_host.h"
+#include "wheelkit_race_picture.h"
 
 #include <algorithm>
 #include <atomic>
@@ -38,7 +39,9 @@ bool g_on = false, g_panel = false, g_attached = false;
 int g_keys[16], g_key_count = 0;   // window thread only
 wk_triples g_screens{};
 std::atomic<float> g_heading{0.0f};  // radians, clockwise from above: the camera's heading (window thread)
-std::atomic<bool> g_racing{false};  // a race is on (game thread): three views only then, the centre screen otherwise
+std::atomic<WheelkitRacePicture> g_race_picture{WheelkitRacePicture::OutsideRace};   // published by the game thread
+WheelkitRacePresent g_race_present;  // window thread only
+bool g_draw_three = false;          // one decision for all passes of a presented frame
 bool g_three = false;              // three projected views over the three screens (the rig's measurements)
 bool g_redrawn_text = false;       // the Redrawn letters option (window thread, before the renderer)
 std::atomic<unsigned long long> g_world_at{0};   // when the 3D world was last drawn (a course's title card has none)
@@ -243,15 +246,29 @@ int wheelkit_views(const float* p, float widen, float out[3][16], float ao[3][7]
     tv.size = sizeof tv;
     if (!p_wk_triples_views(c, &tv)) return 0;
     static int logged = 0;
-    if (g_racing && logged++ == 0) {   // once: the game's projection and the side screens' (the seams' checks read it)
+    if (g_draw_three && logged++ == 0) {   // once: the game's projection and the side screens' (the seams' checks read it)
         char line[300];
         snprintf(line, sizeof line, "sega-rally-2: three views from the game's projection %.4f %.4f %.4f %.4f widen %.3f; left %.4f %.4f %.4f, right %.4f %.4f %.4f",
                  p[0], p[5], p[8], p[9], widen, tv.projection[0][0], tv.projection[0][8], tv.rotation[0][2], tv.projection[2][0], tv.projection[2][8], tv.rotation[2][2]);
         p_wk_log(line);
     }
-    const int count = g_racing ? 3 : 1;   // 1: the centre screen alone (views[1]), the sides black
+    const int count = g_draw_three ? 3 : 1;   // 1: the centre screen alone (views[1]), the sides black
     wheelkit::triples::VulkanViews(p, widen, tv.rotation, tv.projection, out, ao);
     return count;
+}
+
+bool wheelkit_hold_stalled_frame(bool full_race_world) {
+    if (!g_three) return false;
+    using Action = WheelkitRacePresent::Action;
+    const auto action = g_race_present.next(g_race_picture.load(), full_race_world);
+    g_draw_three = action == Action::ThreeViews;
+    if (action != Action::Hold) return false;
+    p_wk_log("sega-rally-2: held the last three-screen frame while the race world was stale");
+    return true;
+}
+
+void wheelkit_frame_presented(bool three) {
+    if (g_three) g_race_present.presented(three);
 }
 bool wheelkit_three_screens() { return g_three; }
 void wheelkit_note(const char* line) { if (g_on && p_wk_log) p_wk_log(line); }
@@ -273,7 +290,7 @@ bool wheelkit_frames_poll() {
     return g_on && g_burst.Poll("sega-rally-2", p_wk_ffb_get_status(&st) && st.state == WK_FFB_FENCED, burst_log);
 }
 void wheelkit_frames_add(const unsigned char* bgra, unsigned width, unsigned height, size_t pitch) {
-    g_burst.Add(bgra, width, height, pitch, g_frames, g_racing ? 3 : 1, burst_log);
+    g_burst.Add(bgra, width, height, pitch, g_frames, g_race_picture.load() == WheelkitRacePicture::Racing ? 3 : 1, burst_log);
 }
 
 // The camera's heading over the ground: its forward axis (view -z) in the world's x and z. The game's own heading is not
@@ -404,12 +421,15 @@ void wheelkit_game_frame() {
     car.size = sizeof car;
     // The race once the world is back after the course's title card (2D, about 5 s): not the card, nor the second of the
     // course before it (the drive board's first command there reached 0.041 at 0.6); 10 s after the last select step at most
+    const auto world_at = g_world_at.load();
     const unsigned long long now = GetTickCount64();
     static unsigned long long step17_at = 0;
     const bool last_step = rd32(SELECT_STEP) == 17;
     if (!last_step) step17_at = 0;
     else if (!step17_at) step17_at = now;
-    car.race_on = int(rd32(SEQUENCE)) == 1 && last_step && rd32(RACE_RESULT) <= 1 && now - g_world_at.load() < 250 &&
+    const bool in_race = int(rd32(SEQUENCE)) == 1 && last_step && rd32(RACE_RESULT) <= 1;
+    const bool world_stale = now - world_at >= 250;
+    car.race_on = in_race && !world_stale &&
                   (g_world_since.load() > step17_at || now - step17_at > 10000);
     float speed = std::bit_cast<float>(rd32(SPEED));
     car.speed = std::isfinite(speed) ? speed : 0.0f;
@@ -432,7 +452,7 @@ void wheelkit_game_frame() {
     car.handbrake = g_inputs.handbrake ? 1.0f : 0.0f;
     car.steer = steer;
     car.yaw = car.race_on ? g_heading.load() : 0.0f;
-    g_racing = car.race_on != 0;
+    g_race_picture = wheelkit_race_picture(g_race_picture.load(), in_race, car.race_on != 0, world_stale);
     if (car.race_on) {   // the view in use, for the runtime's cameras (its name reaches the proof lines)
         wk_camera cam{};
         cam.size = sizeof cam;
@@ -442,7 +462,6 @@ void wheelkit_game_frame() {
         namespace wc = wheelkit::cameras;
         // The race by the game's own state, not by car.race_on: a view change can hold the 3D frame back past 250 ms, and
         // a race counted as stopped then would ask for the view again (issue sega-rally-2-0008).
-        const bool in_race = int(rd32(SEQUENCE)) == 1 && last_step && rd32(RACE_RESULT) <= 1;
         const int view = in_race ? (rd8(VIEW) == 5 ? 1 : 0) : wc::kNoView;
         int remember = wc::kNoView;
         switch (g_restore.Tick(in_race && car.race_on, !in_race, view, g_saved_view, now, remember)) {

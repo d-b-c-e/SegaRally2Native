@@ -1605,13 +1605,17 @@ int main(int argc, char** argv) {
             snprintf(path, sizeof(path), "out/film_out/%04zu.bmp", film_pos);
             presenter.capture_next(path);
         }
+        const bool full_race_world = wheelkit_three_screens() && !g_menu_open && !g_hold && renderer.has_full_world();
+        // Hold before acquiring a swapchain image so the prior image stays on all three screens.
+        if (wheelkit_hold_stalled_frame(full_race_world)) continue;
         presenter.read_back(wheelkit_frames_poll() ? wheelkit_frames_add : nullptr);   // Wheelkit: frame bursts
-        presenter.frame([&](VkCommandBuffer cmd, VkImageView view, VkExtent2D extent) {
+        const bool presented = presenter.frame([&](VkCommandBuffer cmd, VkImageView view, VkExtent2D extent) {
             renderer.record(cmd, view, extent);
             ui.record(cmd, view, extent);
             if (toast_shown) toast_layer.record(cmd, view, extent);   // over the menus too: their backdrop is opaque
             wheelkit_frame(presenter, cmd, view, extent.width, extent.height);
         });
+        if (presented) wheelkit_frame_presented(renderer.three_drawn());
         {   // this image's turn, for out/slow.log
             const VkPresenter::LastFrame& f = presenter.last_frame();
             double now = qpc_seconds();

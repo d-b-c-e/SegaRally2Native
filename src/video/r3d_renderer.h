@@ -78,6 +78,8 @@ public:
     void set_sky_coords(const uint32_t* coords);
 
     void record(VkCommandBuffer cmd, VkImageView target, VkExtent2D extent);
+    bool has_full_world() const;
+    bool three_drawn() const { return three_drawn_; }
     void set_max_aspect(float aspect) { max_aspect_ = aspect; }
     // true: 2D layers upscaled with xBR; false: plain square pixels
     void set_smooth_2d(bool smooth) { smooth_2d_ = smooth; }
