@@ -31,7 +31,7 @@ namespace {
 WK_FUNCTIONS(X)
 #undef X
 
-constexpr const char* VERSION = "0.5.21-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
+constexpr const char* VERSION = "0.5.22-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
 // The drive board's full torque (0x40 from the centre) as a part of the wheel's own maximum, at Steering strength 50.
 // Set against art of rally's held corner at turn-in (0.22 to 0.25): at 0.4 SEGA Rally 2's read 0.13 to 0.17 (2026-11-14)
 constexpr float FORCE_SCALE = 0.6f;
@@ -72,7 +72,7 @@ std::atomic<unsigned long long> g_camera_at{0};        // the last press of VIEW
 // rig profile Wheelkit writes into save\wheelkit.ini ([Triple] Screens, [Telemetry] Enabled): no row for them
 constexpr char PAGES[] = R"({"settings":{"product":"SEGA Rally 2","version":"%s","keys":"F6 settings, F8 force feedback off","pages":{
 "controls":[{"id":"controls.profile","kind":"status","label":"Wheel profile","text":"No wheel set up"},
-{"id":"controls.countdownSpeed","kind":"percent","label":"Countdown speed","default":100,"help":"100%% is the arcade rate (1.0x). 50%% is half speed, 25%% is quarter speed, and 0%% stops the countdown. Lap timing and checkpoint bonuses use their usual rates."}],
+{"id":"controls.countdownSpeed","kind":"percent","label":"Countdown speed","default":100,"help":"100%% arcade speed. 0%% pauses the countdown. Lap timing stays unchanged."}],
 "ffb":[{"id":"ffb.status","kind":"status","text":"Off"},
 {"id":"ffb.enabled","kind":"toggle","label":"Force feedback","default":true,"help":"The arcade cabinet's own force. F8 turns it off."},
 {"id":"ffb.steering","kind":"percent","label":"Steering strength","default":50,"help":"50%% is the tuned strength; 100%% doubles it."}],
