@@ -31,7 +31,7 @@ namespace {
 WK_FUNCTIONS(X)
 #undef X
 
-constexpr const char* VERSION = "0.5.22-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
+constexpr const char* VERSION = "0.5.23-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
 // The drive board's full torque (0x40 from the centre) as a part of the wheel's own maximum, at Steering strength 50.
 // Set against art of rally's held corner at turn-in (0.22 to 0.25): at 0.4 SEGA Rally 2's read 0.13 to 0.17 (2026-11-14)
 constexpr float FORCE_SCALE = 0.6f;
@@ -350,6 +350,16 @@ bool wheelkit_controls(Inputs& in, bool driving) {
                                       {WK_ACTION_BACK, VK_ESCAPE}};
         for (const auto& k : MENU)
             if (pressed(k[0]) && g_key_count < 16) g_keys[g_key_count++] = k[1];
+        // My rig's Previous and Next tab: the port's tab keys (Page Up and Page Down) on its Options and Records screens
+        static const int TABS[][2] = {{WK_ACTION_PREV_TAB, VK_PRIOR}, {WK_ACTION_NEXT_TAB, VK_NEXT}};
+        for (const auto& k : TABS) {
+            int went_down = 0;
+            p_wk_input_action(k[0], &went_down);
+            if (!went_down || g_key_count >= 16) continue;
+            g_keys[g_key_count++] = k[1];
+            static bool logged = false;
+            if (!logged) logged = true, p_wk_log("sega-rally-2: a menu tab key (My rig) reached the port's menus");
+        }
         return false;
     }
     // Added to the keyboard's, as the pads are (app_input.cpp): the stronger steering of the two
