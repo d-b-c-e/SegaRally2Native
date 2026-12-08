@@ -1349,7 +1349,9 @@ void R3DRenderer::record_uploads(const Frame& f) {
         if (!v.world) continue;
         float views[3][16], per[3][7];
         if (wheelkit_views(v.proj, float(f.out_w) / 3.0f / float(f.out_h) * SCREEN_H / SCREEN_W, views, per) != 3) break;
-        constexpr float CLEAN = 1.05f, NEAREST = 1200.0f;   // the painting is clean to 60 degrees (Mountain's edge is at 63); the dome is past 1,200 units
+        // The painting is taken as clean to 60 degrees, the dome past 1,200 units. (49 degrees, tried for the bright band
+        // at a side screen's outer edge on Desert, issue sega-rally-2-0012, widened it into a bright block: not the cause)
+        constexpr float CLEAN = 1.05f, NEAREST = 1200.0f;
         constexpr int LEAST = 32;                           // triangles a dome has at least
         const std::vector<R3DVertex>& vs = scene_->vertices;
         const uint32_t end = std::min<uint32_t>(v.opaque_first + v.opaque_count, uint32_t(vcount));

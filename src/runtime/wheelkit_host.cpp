@@ -31,7 +31,7 @@ namespace {
 WK_FUNCTIONS(X)
 #undef X
 
-constexpr const char* VERSION = "0.5.23-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
+constexpr const char* VERSION = "0.5.24-alpha";   // this build's, by Wheelkit's scheme (not upstream's)
 // The drive board's full torque (0x40 from the centre) as a part of the wheel's own maximum, at Steering strength 50.
 // Set against art of rally's held corner at turn-in (0.22 to 0.25): at 0.4 SEGA Rally 2's read 0.13 to 0.17 (2026-11-14)
 constexpr float FORCE_SCALE = 0.6f;
@@ -57,6 +57,9 @@ constexpr uint32_t SEQUENCE = 0x22D618, SELECT_STEP = 0x22435C, RACE_RESULT = 0x
 constexpr uint32_t SPEED = 0x22F3A8, HUD_GEAR = 0x13AB80, HUD_LAP = 0x13AB94, HUD_POSITION = 0x13AB74, TRANSMISSION = 0x224334;
 // Upstream telemetry (353fbf4): the engine speed before needle smoothing and the player actor's world XYZ in metres.
 constexpr uint32_t ENGINE_RPM = 0x22F364, PLAYER_CAR = 0x2242B0;
+// The engine's limit: no run of the gate (953 of them, full throttle in first and second gear) read more than 6,976, so
+// telemetry's maximum (SimHub's redline and shift lights) is 7,000 (issue sega-rally-2-0013)
+constexpr float ENGINE_RPM_MAX = 7000.0f;
 constexpr uint32_t PHASE = 0x22D624, CLOCK_STATE = 0x22CF84;
 constexpr char COUNTDOWN_ROW[] = "controls.countdownSpeed";
 constexpr uint32_t VIEW = 0x2244EC;   // VIEW CHANGE: 4 the first view, 5 the other (found by RAM dumps around presses; byte)
@@ -101,6 +104,7 @@ void read_engine_and_position(wk_car& car) {
 
     const float rpm = std::bit_cast<float>(rd32(ENGINE_RPM));
     if (std::isfinite(rpm) && rpm >= 0.0f) car.rpm = rpm;
+    car.rpm_max = ENGINE_RPM_MAX;
 
     const uint32_t player = rd32(PLAYER_CAR);
     if (player == 0 || player > RAM_SIZE - sizeof car.position || player % sizeof(float) != 0) return;
@@ -510,8 +514,10 @@ void wheelkit_game_frame() {
     }
     if (car.race_on && race_frames++ % 60 == 0 && race_frames < 60 * 120) {
         snprintf(line, sizeof line, "sega-rally-2: telemetry in a race: %.1f m/s, gear %d, lap %d, position %d, %.2f s; "
-                 "cabinet steer %d accel %d brake %d lever %d; force asked %.3f; camera heading %.0f",
-                 car.speed, car.gear, car.lap, car.race_position, car.race_time, int(g_inputs.steer), int(g_inputs.accel),
+                 "engine %.0f of %.0f rpm, at (%.1f, %.1f, %.1f) m; cabinet steer %d accel %d brake %d lever %d; force asked %.3f; "
+                 "camera heading %.0f",
+                 car.speed, car.gear, car.lap, car.race_position, car.race_time, car.rpm, car.rpm_max, car.position[0],
+                 car.position[1], car.position[2], int(g_inputs.steer), int(g_inputs.accel),
                  int(g_inputs.brake), int(g_inputs.gear), force, car.yaw * 57.29578f);
         p_wk_log(line);
     }
