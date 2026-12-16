@@ -168,7 +168,8 @@ static const wchar_t* const RECORD_TAB_ABOUT[] = {L"Unlocked and still to get", 
 static const wchar_t* const RECORD_GROUPS[] = {L"UNLOCKED", L"LOCKED", L"TOTALS", L"BEST LAPS"};
 
 void Frontend::set_tab(int t) {
-    tab_ = (t + tab_count()) % tab_count();
+    const int first = tab_first(), shown = tab_count() - first;
+    tab_ = first + ((t - first) % shown + shown) % shown;
     scroll_ = 0;
     // the settings page and the records: their first row (the column of sections is not a row)
     selected_ = screen_ == Screen::Options || screen_ == Screen::Records ? 1 : std::min(selected_, int(items().size()) - 1);
@@ -223,6 +224,7 @@ std::vector<Frontend::Item> Frontend::items() const {
     }
     case Screen::Play:
         return {{ARCADE, L"ARCADE CLASSIC", L"", L"The original arcade game"},
+                {VERSUS, L"2 PLAYERS", L"EXPERIMENTAL", L"Split screen on this PC: the arcade's link play, a half of the screen each"},
                 {GHOST, L"GHOST RACE", L"COMING SOON", L"Race against your own best lap (coming soon)", false},
                 {BACK, L"BACK", L"", L"Return to the main menu"}};
     case Screen::Debug: {
@@ -570,7 +572,8 @@ void Frontend::activate(const Item& it, int dir) {
     case OPT_HUD_AREA: settings.hud_43 = !settings.hud_43; push(Action::SettingsChanged); break;
     case OPT_ARCADE_ASPECT: arcade_side().aspect = (arcade_side().aspect + dir + 5) % 5; push(Action::SettingsChanged); break;
     case GHOST: break;                               // coming soon
-    case OPTIONS: options_from_pause_ = false; tab_ = 0; open(Screen::Options); selected_ = 1; break;
+    case VERSUS: push(Action::StartVersus); break;   // the game starts again as two linked copies (app.cpp)
+    case OPTIONS: options_from_pause_ = false; tab_ = versus ? int(EXPERIENCE_TAB) + 1 : 0; open(Screen::Options); selected_ = 1; break;
     case RECORDS: tab_ = 0; open(Screen::Records); selected_ = 1; break;
     case REC_ROW: break;   // a record: nothing to change
     case QUIT: push(Action::Quit); break;
@@ -588,7 +591,7 @@ void Frontend::activate(const Item& it, int dir) {
     case RESUME: push(Action::Resume); break;
     case SETTINGS:
         options_from_pause_ = true;
-        tab_ = 0;
+        tab_ = versus ? int(EXPERIENCE_TAB) + 1 : 0;   // (a versus: no EXPERIENCE section)
         slide_to(Screen::Options, 1);   // the pause's entries out to the right, then the page
         break;
     case OPT_DISPLAY:   // applied at once (app.cpp)
@@ -936,10 +939,11 @@ void Frontend::click(int x, int y) {
     auto list = items();
     if (hovered_ < 0 || hovered_ >= int(list.size()) || !list[hovered_].enabled) return;
     if (list[hovered_].id == TABS) {   // the tab under the pointer (the settings page: the section)
+        const int first = screen_ == Screen::Options || screen_ == Screen::Records ? tab_first() : 0;   // (tab_rects_: the sections shown)
         for (int t = 0; t < int(tab_rects_.size()); t++)
             if (screen_ == Screen::Options || screen_ == Screen::Records ? PtInRect(&tab_rects_[t], p) != FALSE
                                            : x >= tab_rects_[t].left && x < tab_rects_[t].right)
-                set_tab(t);
+                set_tab(first + t);
         return;
     }
     // Option rows: the arrows step down and up; anywhere else the list of values
@@ -2780,6 +2784,7 @@ void Frontend::draw_options_page(const std::vector<Item>& list, bool over_game) 
     const int n_opts = n - 2;   // list: the sections, the options of the open one, BACK
     const bool rec = screen_ == Screen::Records;   // the records: their sections and rows, nothing to change
     const int tabs = rec ? RECORD_TAB_COUNT : TAB_COUNT;
+    const int first = tab_first(), shown_tabs = tabs - first;   // (a versus: from DISPLAY)
     auto tab_label = [&](int t) { return rec ? RECORD_TAB_NAMES[t] : TAB_NAMES[t]; };
     auto tab_about = [&](int t) { return rec ? RECORD_TAB_ABOUT[t] : TAB_ABOUT[t]; };
     // The page darkens what is behind it: the blurred backdrop, or the paused game
@@ -2812,7 +2817,7 @@ void Frontend::draw_options_page(const std::vector<Item>& list, bool over_game) 
     const int sec_h = U(92);
     tab_rects_.clear();
     {   // the open section's ribbon, gliding there from the last one
-        int ty = top + tab_ * sec_h;
+        int ty = top + (tab_ - first) * sec_h;
         int gy, gh;
         glide(glide_tab_, (long(screen_) * 2 + long(options_from_pause_)) * 100003 + h_, ty - U(8), sec_h - U(8), gy, gh);
         RECT r{rail_x - U(20), gy, rail_x + rail_w, gy + gh};
@@ -2820,8 +2825,8 @@ void Frontend::draw_options_page(const std::vector<Item>& list, bool over_game) 
         ribbon(r.left - sl / 2, r.top, r.right, r.bottom, sl, 0.85f, 0.0f, U(10), U(8), 1);
         if (!gliding_) triangle(rail_x + U(8), ty + U(28), U(18), +1, 0xFFE08A, 0.95f);
     }
-    for (int t = 0; t < tabs; t++) {
-        int y = top + t * sec_h;
+    for (int t = first; t < tabs; t++) {
+        int y = top + (t - first) * sec_h;
         bool open_tab = t == tab_;
         RECT r{rail_x - U(20), y - U(8), rail_x + rail_w, y + sec_h - U(16)};
         if (open_tab) {   // (its ribbon drawn above)
@@ -2834,9 +2839,9 @@ void Frontend::draw_options_page(const std::vector<Item>& list, bool over_game) 
              {open_tab ? 0xD2DAE6u : PAGE_FAINT, open_tab ? 0xD2DAE6u : PAGE_FAINT});
         tab_rects_.push_back(r);
     }
-    hit_[0] = {rail_x - U(20), top - U(8), rail_x + rail_w, top + tabs * sec_h - U(16)};
+    hit_[0] = {rail_x - U(20), top - U(8), rail_x + rail_w, top + shown_tabs * sec_h - U(16)};
     {   // BACK, under the sections
-        int y = top + tabs * sec_h + U(28);
+        int y = top + shown_tabs * sec_h + U(28);
         bool sel = selected_ == n - 1;
         RECT r{rail_x - U(20), y - U(6), rail_x + rail_w, y + U(58)};
         if (sel) {
@@ -3130,13 +3135,21 @@ bool Frontend::draw(int w, int h, std::vector<uint32_t>& out) {
         dirty_ = true;
     };
     if (starting) {   // LOADING (as Virtua Cop 2's): the main menu's look, LOADING where PLAY was
-        const std::wstring hint = screen_ == Screen::Debug ? L"DEBUG: the game goes on to the practice race"
-                                                           : L"The credit goes in and the game starts: pick your race";
+        const std::wstring hint = !loading_hint.empty()      ? loading_hint
+                                  : screen_ == Screen::Debug ? L"DEBUG: the game goes on to the practice race"
+                                                             : L"The credit goes in and the game starts: pick your race";
         const Screen keep_screen = screen_;
         const int keep = selected_;
         screen_ = Screen::Main, selected_ = 0;
         draw_side_menu({{PLAY, L"LOADING", L"", hint}});
         screen_ = keep_screen, selected_ = keep;
+        if (loading_progress >= 0) {   // how far it has got: a thin bar under the logo's column, near the bottom
+            const int cx = int(w_ - LOGO_FROM_RIGHT * u_), half = U(300), y0 = h_ - U(150), y1 = y0 + U(6);
+            const int x1 = cx - half + int(2 * half * std::clamp(loading_progress, 0.0f, 1.0f));
+            fill(cx - half, y0, cx + half, y1, 0x000000, 0.45f);
+            fill(cx - half, y0, x1, y1, GOLD_BOTTOM, 1.0f);
+            fill(cx - half, y0, x1, y0 + std::max(1, U(2)), GOLD_TOP, 1.0f);
+        }
         hit_.clear();   // (nothing to click)
         values_.clear();
         dirty_ = true;   // its light moves: drawn again every refresh
