@@ -64,6 +64,8 @@ struct AtmosphereUniform {
     float car_probe[4];
     float car_box[48];
     float car_shadow[4];
+    float cam0[4];   // PHOTO MODE's free camera (r3d.vert)
+    float cam1[4];
 };
 
 // The cars, stands and poles are a few units big, so the map covers little
@@ -1463,6 +1465,8 @@ void R3DRenderer::update_atmosphere(const ScreenLayout& lay, uint32_t target_w, 
     u.car_shadow[1] = std::clamp(shade_keep[0], 0.0f, 1.0f);
     u.car_shadow[2] = std::clamp(shade_keep[1], 0.0f, 1.0f);
     u.car_shadow[3] = std::clamp(shade_keep[2], 0.0f, 1.0f);
+    memcpy(u.cam0, cam_, sizeof(u.cam0));
+    memcpy(u.cam1, cam_ + 4, sizeof(u.cam1));
     memcpy(atmosphere_uniform_.mapped, &u, sizeof(u));
 }
 
@@ -1521,7 +1525,7 @@ void R3DRenderer::record_uploads(const Frame& f) {
         transition(cmd, sky_coords_, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         layers_dirty_ = false;
     }
-    const size_t nbacks = vcount && shadowmap_backs() ? scene_->backs.size() : 0;
+    const size_t nbacks = vcount && (shadowmap_backs() || cam_on_) ? scene_->backs.size() : 0;   // (FREE CAMERA draws them too)
     size_t total = vcount + nbacks;
     if (total * sizeof(R3DVertex) > vertices_.size) {
         vkDeviceWaitIdle(dev_);
@@ -1923,6 +1927,10 @@ void R3DRenderer::record_world(const Frame& f) {
                     // Full-screen viewports are widened (wider horizontal field of
                     // view, same vertical one); smaller ones keep their 4:3 place
                     bool full = v.x <= 0.5f && v.w >= SCREEN_W - 0.5f;
+                    // PHOTO MODE: the free camera moves the picture, not the HUD's small 3D
+                    // viewports (the rev counter's needle), which go with the texts
+                    const bool free_view = cam_still_ && (full || v.world);
+                    if (cam_still_ && !free_view && cam_hide_small_) continue;
                     float vx = full ? 0.0f : v.x + lay.game_x0, vw = full ? lay.view_w : v.w;
                     // A small viewport of the HUD (the rev counter's needle)
                     // goes with its corner of the 2D HUD
@@ -1959,7 +1967,7 @@ void R3DRenderer::record_world(const Frame& f) {
                         pb[0] /= widen;
                         pb[8] /= widen;
                     }
-                    pc.proj[1] = pb[0], pc.proj[2] = pb[5], pc.proj[4] = pb[8], pc.proj[6] = pb[9], pc.proj[3] = 1.0f;
+                    pc.proj[1] = pb[0], pc.proj[2] = pb[5], pc.proj[4] = pb[8], pc.proj[6] = pb[9], pc.proj[3] = free_view ? 2.0f : cam_still_ ? 3.0f : 1.0f;   // (r3d.vert)
                     pc.sun[0] = v.sun[0];
                     pc.sun[1] = v.sun[1];
                     pc.sun[2] = v.sun[2];
@@ -2024,6 +2032,10 @@ void R3DRenderer::record_world(const Frame& f) {
                                        sizeof(pc), &pc);
                     if (pass == 0) {
                         vkCmdDraw(cmd, count, 1, v.opaque_first, 0);
+                        // FREE CAMERA: what faced away from the game's camera is seen from the other side now
+                        // (the scene leaves those out; the solid ones are kept apart, scene_->backs)
+                        if (cam_on_ && free_view && v.back_count && size_t(v.back_first) + v.back_count <= backs_uploaded_)
+                            vkCmdDraw(cmd, v.back_count, 1, uint32_t(vcount + v.back_first), 0);
                         continue;
                     }
                     draw_runs(translucent_, blob_);
@@ -2084,9 +2096,9 @@ void R3DRenderer::record_world_depth(const Frame& f, const R3DViewport& w, bool 
     else memcpy(wp, w.proj, sizeof(wp));
     float ap[24] = {wp[0] / (full ? widen : 1.0f), wp[5], wp[8] / (full ? widen : 1.0f),
                     wp[9], vx * sx + jitter_x, w.y * sy + jitter_y, vw * sx, w.h * sy,
-                    ao_radius, std::min(ao_strength_, 1.0f) * 0.85f * ao_gain, w.fog_density, w.fog_start,
-                    alpha_seed, 0.12f * float(out_h), rt_ao_ ? ao_rays : 0.0f, rt_split ? 1.0f : 0.0f,
-                    rt_gi_ ? gi.strength : 0.0f, rt_gi_ ? gi.rays : 0.0f, gi.reach, gi_turn(),
+                    ao_radius, cam_on_ ? 0.0f : std::min(ao_strength_, 1.0f) * 0.85f * ao_gain, w.fog_density, w.fog_start,
+                    alpha_seed, 0.12f * float(out_h), rt_ao_ && !cam_on_ ? ao_rays : 0.0f, rt_split ? 1.0f : 0.0f,
+                    rt_gi_ && !cam_on_ ? gi.strength : 0.0f, rt_gi_ && !cam_on_ ? gi.rays : 0.0f, gi.reach, gi_turn(),
                     w.ambient * light_gain_, 0.0f, 0.0f, 0.0f};
     auto fullscreen = [&](VkPipeline pipe, Image& target, VkImageView view, uint32_t tw, uint32_t th) {
         VkRenderingAttachmentInfo at{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};

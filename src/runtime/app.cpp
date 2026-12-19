@@ -38,6 +38,7 @@
 #include "inputs.h"
 #include "link_board.h"
 #include "options.h"
+#include "photo_mode.h"
 #include "ppc_rt.h"
 #include "rom_zip.h"
 #include "scene_record.h"
@@ -1254,6 +1255,7 @@ int main(int argc, char** argv) {
         else if (getenv("LW_MENU_KEYS") || getenv("LW_MENU_SHOT") || getenv("SR2_RESTARTED")) frontend.open(Frontend::Screen::Main);
         else frontend.open_splash();
         g_menu_open = !g_opt.arcade && !g_opt.player;
+        frontend.photo_offered = false;
         presenter.input_hook = [&](UINT msg, WPARAM wp, LPARAM lp) -> bool {
             // A test run in the background (LW_BACKGROUND): the menus only take the scripted keys
             // (LW_MENU_KEYS...), not the wheel or the pointer of someone working over the window
@@ -1261,6 +1263,7 @@ int main(int argc, char** argv) {
             if (background && msg != WM_KEYDOWN) return msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN ||
                                                          msg == WM_RBUTTONDOWN || msg == WM_MOUSEWHEEL;
             int x = GET_X_LPARAM(lp), y = GET_Y_LPARAM(lp);
+            if (photo_mode::window_message(msg, wp, lp, frontend.active())) return true;
             if (!frontend.active()) {   // in the game: Esc pauses
                 if (msg == WM_KEYDOWN && wp == VK_ESCAPE) {
                     frontend.open(Frontend::Screen::Pause);
@@ -1471,8 +1474,14 @@ int main(int argc, char** argv) {
         renderer.set_sr2_hud_splits(l.hud_splits);
         renderer.set_sr2_hud_over_picture(l.hud_over_picture);
         renderer.set_overlay_brightness(l.overlay_brightness);
-        renderer.set_text_cells(l.text_cells.data());
-        renderer.set_layers(l.back.data(), l.front.data());
+        if (photo_mode::hides_texts()) {   // PHOTO MODE: without the game's own texts over the picture
+            static const std::vector<uint32_t> no_front(SCREEN_W * SCREEN_H, 0), no_text(TextHD::ROW_TEXELS * TextHD::ROWS, 0);
+            renderer.set_text_cells(no_text.data());
+            renderer.set_layers(l.back.data(), no_front.data());
+        } else {
+            renderer.set_text_cells(l.text_cells.data());
+            renderer.set_layers(l.back.data(), l.front.data());
+        }
         shift_from = l.shift_from;
         shift_to = l.shift_to;
         shown = l.frame;
@@ -1892,6 +1901,10 @@ int main(int argc, char** argv) {
                 frontend.refresh_hz = hz;
                 frontend.invalidate();
             }
+            if (const bool offer = photo_mode::allowed(); frontend.photo_offered != offer) {   // (the pause's entry)
+                frontend.photo_offered = offer;
+                frontend.invalidate();
+            }
             if (frontend.sync_locked != sync_locked) {   // (SYNC TO MONITOR's hint)
                 frontend.sync_locked = sync_locked;
                 frontend.invalidate();
@@ -1916,8 +1929,13 @@ int main(int argc, char** argv) {
             for (int i : stats_take_new_achievements())   // (ARCADE ORIGINAL: counted, not shown)
                 if (!g_opt.arcade) toast.push(achievement_table()[size_t(i)].name, achievement_table()[size_t(i)].text);
             // The author's credit over the attract (seen with the menu off, --no-menu)
-            toast.set_credit(L"PC port by snicolast", L"github.com/snicolast/SegaRally2Native",
-                             g_in_attract && !g_menu_open && !g_boot_skip && !g_arcade_entry && !g_opt.arcade);
+            const wchar_t *photo_title, *photo_text;   // PHOTO MODE's keys, or the photo just saved
+            bool photo_visible;
+            if (photo_mode::notice(frontend.pad_prompts, photo_title, photo_text, photo_visible))
+                toast.set_credit(photo_title, photo_text, photo_visible);
+            else
+                toast.set_credit(L"PC port by snicolast", L"github.com/snicolast/SegaRally2Native",
+                                 g_in_attract && !g_menu_open && !g_boot_skip && !g_arcade_entry && !g_opt.arcade);
             RECT rc;
             GetClientRect(presenter.hwnd(), &rc);
             if (toast.draw(rc.right, rc.bottom, qpc_seconds(), toast_pixels))
@@ -2015,6 +2033,10 @@ int main(int argc, char** argv) {
                     [[fallthrough]];
                 case Frontend::Action::Resume:
                     close_menu();
+                    break;
+                case Frontend::Action::PhotoMode:   // (from the pause)
+                    close_menu();
+                    photo_mode::enter();
                     break;
                 case Frontend::Action::StartDebug:   // DEBUG: a practice race of a course with a car (runtime.cpp, debug_jump_frame)
                     g_debug_jump = frontend.debug_choice;
@@ -2394,7 +2416,7 @@ int main(int argc, char** argv) {
             }
             if (at_quit >= 0 && t >= at_quit) at_quit = -1, presenter.close();
         }
-        if (pad_pause && g_opt.menu && !frontend.active()) {
+        if (pad_pause && g_opt.menu && !frontend.active() && !photo_mode::on()) {   // (START leaves PHOTO MODE: below)
             frontend.open(Frontend::Screen::Pause);
             pad_in_menu = true;
             g_menu_open = g_hold = true;
@@ -2402,6 +2424,17 @@ int main(int argc, char** argv) {
         press_update();
         parts.input = qpc_seconds() - input_from;
         parts.vibration = g_vibration_seconds;
+        photo_mode::update(presenter, renderer, frontend.active());
+        // (the picture stands still, so it is redone here)
+        if (photo_mode::take_redraw() && layers_shown) apply_2d(*layers_shown);
+        // The faces the game's camera does not see take the texture pack too, only while PHOTO MODE shows them
+        if (photo_mode::on() && scene && !scene->backs_packed) {
+            std::lock_guard<std::mutex> lock(prep_mutex);
+            std::lock_guard<std::mutex> back_lock(back_build_mutex);
+            builder.pack_backs(const_cast<R3DScene&>(*scene), texture_pack(), g_texture_ram);
+            auto images = pack.take_new_images();
+            if (!images.empty()) renderer.add_replacements(images);
+        }
         bool f12 = GetForegroundWindow() == presenter.hwnd() && (GetAsyncKeyState(VK_F12) & 0x8000);
         if (f12 && !f12_was_down) capture_2d = true;
         f12_was_down = f12;
