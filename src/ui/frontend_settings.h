@@ -1,0 +1,145 @@
+// The PC settings the menus change and save/settings.ini keeps (PC EDITION at
+// the top of the file, ARCADE ORIGINAL in its [arcade] section). Plain data
+// with no Windows header, so tests can read and write it.
+#pragma once
+#include <string>
+
+struct FrontendSettings {
+    bool fullscreen = false;   // (written as display_mode != window, for older versions)
+    int display_mode = 0;      // MODE: 0 window, 1 borderless (the desktop's resolution), 2 exclusive full screen
+    bool display_mode_saved = false;   // load() found it (else from fullscreen: borderless, as before)
+    int res_w = 0, res_h = 0;  // RESOLUTION: the window's inside, or the full-screen mode (0: default window / the desktop's)
+    int render_scale = 100;    // RENDER SCALE, %: the 3D drawn at this share of the screen's size (--scale; next launch)
+    int vsync = 1;             // VSYNC: 1 on (FIFO), 2 adaptive (FIFO_RELAXED), 0 off (MAILBOX, else IMMEDIATE)
+    int max_fps = 0;           // MAX FPS: 0 the monitor's refresh rate, -1 UNLIMITED, else pictures a second at most
+    bool background_fps = true;   // BACKGROUND FPS: 30 a second at most while another window has the focus
+    int volume = 5;    // 0..10 (output gain): the sound effects and voices
+    int music = 5;     // 0..10: the music board's gain
+    int speakers = 0;  // 0 stereo, 1 surround 4.0, 2 headphones (AudioStream::Speakers)
+    int rear_boost = 6;  // dB on the rear pair: 0, 3, 6, 9, 12
+    bool cubic_samples = true;   // smooth (cubic) sample interpolation instead of the original linear one
+    int aa = 0;        // 0 MSAA, 1 DLAA, 2 off, 3 DLSS QUALITY, 4 BALANCED, 5 PERFORMANCE, 6 ULTRA PERFORMANCE, 7 FXAA (next launch)
+    // settings.ini only (dlss_model = auto / k / m / l), for advanced users: the
+    // model DLAA and DLSS use. 0 AUTO (dlss::preset_for), 1 K, 2 M, 3 L
+    int dlss_model = 0;
+    bool aa_saved = false;   // load() found it in the file (not there on the first run: chosen then for the GPU and the screen, app.cpp)
+    bool haze = true;  // distance haze
+    int bloom = 2;     // glow around bright things: 0 off, 1 low, 2 medium, 3 high
+    bool ao = true;    // ambient occlusion
+    bool sun = true;   // a stronger, warmer sunlight in clear outdoor scenes
+    bool shadows = true;   // sun shadows
+    bool car_probes = true;    // the cars darken in the shade: light probes on them (with the sun shadows)
+    bool car_shadows = true;   // ... and the world's sun shadows fall on them pixel by pixel
+    int ray_tracing = 2;   // traced through the world (GPUs with ray tracing): 0 off, 1 sun shadows, 2 also ambient occlusion
+    bool soft = true;      // soft particles
+    bool hdr = true;       // HDR lighting
+    bool reflections = true;   // the world mirrored on the cars (ray tracing)
+    int gi = 1;                // global illumination, the sun's light bounced off the world (ray tracing): 0 off, 1 on
+    bool dust = true;      // Sega Rally 2: dust and stones as particles (false: the game's own flat fans)
+    // OBJECT DISTANCE: metres ahead of the camera the spectators, cameramen, signs,
+    // cones... appear from: 250, 200, 150 or 100 (the arcade's)
+    int object_distance = 250;
+    bool sharpen = true;   // contrast adaptive sharpening
+    bool hd_hud = true;    // redrawn HUD and game screens (false: the ROM's own graphics)
+    bool hd_liveries = true;   // the cars' redone paint, textures/*.png (false: the ROM's own textures)
+    // The arcade's difficulty, in the game's own numbering (bits 19-21 of the
+    // operator settings word, RAM 0x4A9D18): 0 NORMAL, 1 HARD, 2 VERY HARD,
+    // 3 VERY EASY, 4 EASY. It sets the time at the start and at each checkpoint
+    int difficulty = 0;
+    // PLAY > ARCADE CLASSIC's race set-up, the other operator settings (GAME
+    // ASSIGNMENTS; runtime.cpp): GAME MODE 0 NORMAL / 1 SPECIAL, DEFAULT VIEW
+    // 0 DRIVER / 1 BEHIND, SPEED 1 KM/H / 0 MPH (the operator's defaults)
+    int game_mode = 0, default_view = 0, speed_kmh = 1;
+    // ASPECT: 0 AUTO (fills the window, up to 32:9), 1 32:9, 2 21:9, 3 16:9, 4 4:3 (the
+    // original picture, the HUD in its place). The widest picture: a wider window gets black bars
+    int aspect = 3;
+    // HUD: false WIDE (its corners out at the picture's sides, up to a 16:9 one's),
+    // true 4:3 (in its place in the middle, as on the cabinet, whatever ASPECT is).
+    // With ASPECT 4:3 the picture is 4:3 anyway, so it changes nothing there
+    bool hud_43 = false;
+    bool free_play = true;   // ARCADE ORIGINAL (its pause menu): FREE PLAY, or a coin per game
+    // EXPERIENCE (the file's first section only): 0 PC EDITION, 1 ARCADE ORIGINAL. Each
+    // experience keeps its own settings: PC EDITION's at the top of the file, ARCADE
+    // ORIGINAL's in its [arcade] section
+    int experience = 0;
+    bool smooth = true;     // the 3D drawn between game frames at the monitor's refresh rate
+    // SYNC TO MONITOR (OPTIONS > DISPLAY): MOTION ORIGINAL, and on a monitor at
+    // about the arcade's 57.5 Hz the game runs one frame per refresh, the way an
+    // emulator synced to the refresh does, instead of on its own 57.524 Hz clock (app.cpp)
+    bool sync_monitor = false;
+    int saturation = 100;   // colour saturation in % (100 = original, the default)
+    int gamma = 100;        // gamma x 100 (100 = original, higher = brighter)
+    int vibration = 2;      // gamepad vibration: 0 off, 1 low, 2 medium, 3 high
+    int trigger_rumble = 100;   // the triggers' own motors (Xbox One / Series pads), % of VIBRATION's strength, steps of 10
+    // CONTROLS > STICK AND TRIGGERS (gamepad.cpp): the steering stick's dead zone (% of its
+    // travel), how quickly it reaches the car's whole lock (%), the same for the pedal
+    // triggers. The defaults are the feel before these options (steer_full_at, trigger_full_at)
+    int stick_dead = 4;         // 0..30
+    int steer_sens = 100;       // 60..150, steps of 10
+    int trigger_dead = 19;      // 0..40: the game's own pedals do nothing under ~19 % (0x30 of 0xFF)
+    int trigger_sens = 100;     // 50..150, steps of 10
+    // The gamepad's buttons in the menus: 0 AUTO (PlayStation's for a DualShock or
+    // a DualSense, else Xbox's), 1 XBOX, 2 PLAYSTATION
+    int button_prompts = 0;
+    bool splash = true;     // the logo video at launch (splash_screens = 0: straight to the menu)
+    bool menu_music = true; // the game's Main Title in the menus
+    // settings.ini only: UDP telemetry for SimHub and motion rigs (runtime/telemetry.h),
+    // to 127.0.0.1 on this port. Off by default
+    bool telemetry = false;
+    int telemetry_port = 20777;
+    int telemetry_format = 0;        // dirt or ogs-ts (TelemetryFormat, runtime/telemetry.h)
+
+    // save/settings.ini; missing keys keep their current value. section: "" the
+    // file's first one (PC EDITION and the keys of the whole game), "arcade" ARCADE ORIGINAL's
+    void load(const char* path, const char* section = "");
+    // settings.ini's text (save_settings() in app.cpp writes it): one
+    // "key = value" line per setting (section: without the keys of the whole
+    // game and EXPERIENCE)
+    std::string text(bool section = false) const;
+    // ARCADE ORIGINAL's settings before it has a section of its own: these (the
+    // screen, the sound, the controls) with the arcade's own look: the ROM's HUD
+    // and paint, no ray tracing or new effects, MOTION SMOOTH, ASPECT 4:3
+    FrontendSettings arcade_defaults() const;
+    // Those base values of ARCADE ORIGINAL (its [arcade] section's first time, and RESTORE ORIGINAL):
+    // everything but the screen (MODE, RESOLUTION, RENDER SCALE, VSYNC, MAX FPS...), the
+    // speakers and the controls, which stay the player's
+    void arcade_base();
+    // ASPECT as numbers: the widest picture (window width over height) and the
+    // shape of a pixel: in every ASPECT the cabinet's (496 x 384 on a 4:3 monitor,
+    // 1.032 wider than tall), so cars and HUD keep their proportions in widescreen too
+    static float aspect_ratio(int aspect);
+    static float pixel_aspect(int /*aspect*/) { return (4.0f / 3.0f) / (496.0f / 384.0f); }
+};
+
+// STEERING SENSITIVITY and TRIGGER SENSITIVITY as the share of the travel (0..1)
+// where the stick gives the car's whole lock and a trigger the whole pedal. The
+// game turns no further than 80 of the steering's 127 from the middle, so with
+// the stick straight from 4 % to 98 % (before these options) that is at 63 %;
+// its pedals go from 0x30 to 0xBF of 0xFF, all of it at 75 % of a trigger.
+// 100 %: those; less: further along (60 %: the stick's edge), more: sooner
+inline float steer_full_at(int dead, int sens) {
+    float d = float(dead) / 100.0f, at = (0.04f + 0.94f * 80.0f / 127.0f) * 100.0f / float(sens > 0 ? sens : 100);
+    return at < d + 0.1f ? d + 0.1f : at > 0.98f ? 0.98f : at;
+}
+inline float trigger_full_at(int dead, int sens) {
+    float d = float(dead) / 100.0f, at = 0.75f + float(100 - sens) * 0.005f;
+    return at < d + 0.1f ? d + 0.1f : at > 1.0f ? 1.0f : at;
+}
+// The stick's distance from the middle (0..1) as the steering sent to the game, 0..1 of
+// the 127 from the middle: 0 in the dead zone, the game's whole lock (80 of 127) at
+// steer_full_at, on to 127 past it (nothing more to the game, as before these options)
+inline float pad_steer(float m, int dead, int sens) {
+    float d = float(dead) / 100.0f, full = steer_full_at(dead, sens);
+    if (m < d) return 0.0f;
+    float t = (m - d) / (full - d) * (80.0f / 127.0f);
+    return t > 1.0f ? 1.0f : t;
+}
+// A trigger's pull (0..1) as the pedal sent to the game, 0..1 of 0xFF: the game takes
+// its pedals from 0x30 to 0xBF, so past the dead zone it starts at 0x30 and is at 0xBF
+// at trigger_full_at
+inline float pad_pedal(float t, int dead, int sens) {
+    float d = float(dead) / 100.0f, full = trigger_full_at(dead, sens);
+    if (t <= d) return 0.0f;
+    float v = (48.0f + (t - d) / (full - d) * (191.0f - 48.0f)) / 255.0f;
+    return v > 1.0f ? 1.0f : v;
+}

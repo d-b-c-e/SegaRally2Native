@@ -1,10 +1,10 @@
 # Game RAM (Sega Rally 2)
 
 PowerPC RAM addresses (big-endian, 32-bit words unless said otherwise) for the
-game's race state, found for statistics and achievements (src/runtime/stats.cpp
-still holds Star Wars Trilogy's table). "Confirmed" means seen changing in real
-runs, not just read in the disassembly. Addresses of code are the original
-PowerPC ones (fn_XXXXXXXX in build/gen).
+game's race state, found for statistics and achievements (src/runtime/stats.cpp).
+"Confirmed" means seen changing in real runs, not just read in the disassembly.
+Addresses of code are the original PowerPC ones (fn_XXXXXXXX in build/gen).
+The addresses the port uses are named in src/runtime/game_ram.h.
 
 How it was found:
 
@@ -53,7 +53,7 @@ Base 0x22CF14 (`lis 0x23; addi -0x30EC`). Offsets are from the base.
 | 0x22CF1C | +0x08 | 3 bytes | Player's name (3 letters, '.' padded), copied at race set-up from 0x4C271C (fn_00046AAC). "..." when no name was given |
 | 0x22CF28 | +0x14 | int | The car in another numbering (NOT the model index: SELECT CAR 0, 1, 2, 3 gave 7, 4, 5, 2 here). Use 0x224324, the SELECT CAR choice, which stays set through the races: the model index (0 Peugeot 306, 1 Toyota Corolla, 2 Ford Escort, 3 Subaru Impreza, 4 Mitsubishi Lancer, 5 Lancia Stratos, 6 Toyota Celica and 7 Lancia Delta hidden) |
 | 0x22CF2C | +0x18 | int | Transmission (0 AT, 1 MT); 0x224334, the select's choice, is the same and is what stats.cpp reads |
-| 0x22CF48 | +0x34 | int | **Round** = course of the race being run, table 0xF244C: course id + 6 × kind. Kinds: championship (C_) 0-5, practice (P_) 6-11, attract (A_) 12-17, 18 = the championship ending scene. Course ids: 0 DESERT_OLD, 1 FOREST, **2 MOUNTAIN, 3 DESERT, 4 MONACO (Riviera), 5 SWEDISH (Snowy)**. Confirmed championship order: 3 Desert, 2 Mountain, 5 Snowy, 4 Riviera; practice Desert 9, Mountain 8, Riviera 10 |
+| 0x22CF48 | +0x34 | int | **Round** = course of the race being run, table 0xF244C: course id + 6 × kind. Kinds: championship (C_) 0-5, practice (P_) 6-11, attract (A_) 12-17, 18 = the championship ending scene. Course ids: 0 DESERT_OLD, 1 FOREST, **2 MOUNTAIN, 3 DESERT, 4 MONACO (Riviera), 5 SWEDISH (Snowy)**. Confirmed championship order: 3 Desert, 2 Mountain, 5 Snowy, 4 Riviera; practice Desert 9, Mountain 8, Riviera 10. SELECT COURSE's choice (0x224328) becomes the course id through the table at **0xF1F20** (3, 2, 4, 5; read by the race set-up 0x46AAC into +0x1C): no choice reaches 0 or 1. FOREST is the unused fifth stage found in 2026 (its own laps and championship times in the ROM; practice times only a 999 s placeholder, replaced in RAM by game_hooks.cpp). With FOREST on (`--no-forest` turns it off; never in ARCADE ORIGINAL) SELECT COURSE has a fifth card for it, after SNOWY: the carousel's hooks are in tools/game_hooks.py |
 | 0x22CF4C | +0x38 | int | Stages in this game: 4 championship, 1 practice |
 | 0x22CF50 | +0x3C | int | Laps of this race: 1 in championship stages except Riviera (2); practice 3 (Desert, Mountain), 5 (Riviera) |
 | 0x22CF54 | +0x40 | int | Sections per lap (8) |
@@ -120,6 +120,25 @@ detection is the time left (0x22CF88) going **up** while the clock counts
 (lap-line extensions don't move it). DEBUG TIME INFINITE holds the time left
 at its maximum, so it hides the jumps; the game is marked cheated then anyway.
 
+### Co-driver (pace notes)
+
+Each course's structure (table 0xE8408, 0x60 bytes per course id; the race
+set-up fn_0002BA30 keeps a pointer to it at +0x50) points at +0x5C to its
+pace notes, 24 bytes each, a negative track point ending the list:
+
+| Offset | Meaning |
+|---|---|
+| +0x00 | track point (0..255) where it is called: when +0xA4 equals it |
+| +0x04 | condition: -1 always, 1 first lap only, 2 not on the final lap, 3 jump crowd sounds by speed, 4 sound 0x2B, 5 the final lap's goal sound (0xF16D4) |
+| +0x08 | first word, 0..8: sound 168 + n, then the call after the frames in table 0xF160C |
+| +0x0C | HUD sign (-1 none): the 36 signs in alphabetical order of their records in the banked CROM (0 bridge ... 5 easy_left, 7 easy_right, 9 h_right, 14 k_right, 19/20 long_easy_left/right, 23 long_mid_left, 26 mid_left, 28 mid_right ...; tools/make_signs.py) |
+| +0x10 | second sign after it (-1 none; 0 bridge, 10 hazard) |
+| +0x14 | the call, a sound command (right-hand ones a0 18 xx, left-hand a0 19 xx at the same xx) |
+
+fn_0003E5C8 finds the next note at the start (index +0xC4, its point +0xC8),
+fn_0003E68C calls it. FOREST's list (0xE5090) has only the end: game_hooks.cpp
+writes FOREST its own and points its structure there.
+
 ## Finish, stage cleared, time up, championship result
 
 Confirmed sequence for each championship stage (forced runs, every 30 frames):
@@ -160,6 +179,13 @@ So, for achievements:
 
 ## Records and the name
 
+The records live in the board's backup RAM at 0xFE0C0000 (16-bit values at a
+4-byte stride, a second copy at 0xFE0D0000). At power on fn_00076E14 reads it
+into RAM from 0x4B2180, the copy the game works on, and fn_0007746C writes
+it back. The port keeps those 128 KB in save/backup.bin (runtime.cpp,
+backup_ram_*), so the records outlive the program as they outlived a power
+cut on the board.
+
 fn_0002BD60 puts a finished game into the records (the game's backup RAM
 block 0x4B2208..0x4B3D1C, per its own `bkram` debug lines):
 
@@ -184,6 +210,25 @@ game's settings, need an input this script never gave, or belong to the link
 record" without it: rankingRank 0x22D608 >= 0 read once the phase leaves 1
 after a finished game (it is -1 after a time up), or a change in the
 0x4B2210 table.
+
+## Timer features
+
+The debug text "--- Timer Feature ---" (fn_0004D46C) lists them. 0x4BE60, at
+power on: with "Num of games" (0x4B21C0, backup RAM) above 99 it sets "Timer
+Start" (bit 0x40 of the operator settings word 0x4A9D18) and dates it
+(0x1D13DC); fn_0004BADC gives the hours since that date. Then:
+
+- "Use Command" (fn_0004BCF0): Timer Start and more than 719 hours (30 days):
+  VIEW CHANGE + HAND BRAKE on SELECT CAR slides to the hidden pair.
+- "Disp Command" (fn_0004BC38): more than 2879 hours (120 days).
+- "Mini Game" (fn_0004BDA8): more than 719 hours.
+- Linked cabinets (link type (w >> 22) & 0xF above 1) take the three from the
+  master's status word instead (0xC0000900 + slot * 0x800 + 0x28; 0x38C68
+  writes this board's: 0x80000000 Use, 0x40000000 Disp, 0x20000000 Mini).
+
+The port never starts the timer (0x4BF00, the count compared with 99, sees
+it never reached: the hidden cars are in SELECT CAR already;
+tools/game_hooks.py, game_hooks.cpp).
 
 ## Operator settings (EEPROM copy) and difficulty
 
@@ -243,9 +288,100 @@ difficulty and its first checkpoint adds 2100 / 1500 / 1200 / 1080 / 780
 frames (35 / 25 / 20 / 18 / 13 s) on VERY EASY / EASY / NORMAL / HARD /
 VERY HARD.
 
-The DIFFICULTY option (OPTIONS > GAME, `--difficulty`) rewrites these three
+DIFFICULTY (PLAY > ARCADE CLASSIC's race set-up, `--difficulty`) rewrites these three
 bits of the RAM copy every frame when they differ (runtime.cpp); the EEPROM
 itself (save/eeprom.bin) keeps the operator's setting.
+
+The test menu's GAME ASSIGNMENTS rows (table at 0xF94xx: name, values,
+count, field) list each field's values in bit order, 0 first: SPEED
+0 MPH / 1 KM/H, DEFAULT VIEW 0 DRIVER / 1 BEHIND, GAME MODE 0 NORMAL /
+1 SPECIAL. Read back from RAM, the default word 0xC402B61F is KM/H, DRIVER,
+NORMAL, difficulty NORMAL. When each one is read:
+
+- SPEED: by the HUD as it draws, so the bit works at any time.
+- GAME MODE: at the race set-up (0x46AAC calls 0x2C854 / 0x2C978, which put
+  0/1 or 2/3 in the game structure's +0x00 and +0x10: 0 championship, 1
+  championship SPECIAL, 2 practice, 3 practice SPECIAL). The owner's manual:
+  "Setting of Laps... SPECIAL (more laps, a long-time game mode for events)".
+  The laps (+0x3C) come from the table at 0xE8388, 8 words per mode, one per
+  course (0x404BC): 1 lap (Riviera 2), SPECIAL 3 (Riviera 5); practice 3
+  (Riviera 5), SPECIAL 10. SPECIAL also started a Desert championship with
+  80 s instead of 50.
+- DEFAULT VIEW: copied at the credit (0x2C7D4, from the main loop at 0x2DD04)
+  into the game structure's +0x20 (0x22CF34): 0xC9 DRIVER, 0xCA BEHIND. PLAY
+  finds the game past that point, so the race set-up also writes 0x22CF34
+  while the selects are on (select step 3 to 14).
+
+### Coin assignments, FREE PLAY
+
+The COIN ASSIGNMENTS word is at **0x4A9D10** (EEPROM copy): bit
+**0x00200000 = FREE PLAY**, (w >> 22) & 0xFF the COIN/CREDIT SETTING number.
+The game tests the bit before it counts credits (0x1958, 0x1FE4, 0x27C4C,
+0x29E2C, 0x2CAF8, 0x663B4; credits at 0x4B21A0). The test menu edits a copy
+of it at 0x222CC4 (writing there changes nothing in the game). With the bit
+set the attract shows PRESS START BUTTON and FREE PLAY, and START alone
+begins a game.
+
+Changed while the attract is on screen, the game prints CREDIT 0 over FREE
+PLAY without clearing the line (CREDITL0.Y). ARCADE ORIGINAL therefore
+restarts the program once the attract is reached, as a cabinet does when the
+operator leaves the TEST menu: at **0x0** (the program's start: power-on,
+SEGA logo, attract, about 400 frames). 0x4C is not that: it enters the TEST
+menu first (0x137124 = 1, then 0x7107C), which ran unseen for some 1900
+frames. Writing -1 (power on) to the main sequence's next entry leaves the
+game stuck.
+
+## Mini Game (RIVIERA)
+
+On RIVIERA, knock down the two cones on a lap and a gap opens in the wall on
+the next one. fn_0003F62C, at the race set-up, sets +0x6B8 of the game
+(0x22CF14) when fn_0004BDA8 ("Mini Game", the arcade's timer: 30 days after
+the board's 100th game, "Num of games" 0x4B21C0) says yes, the course id
+(+0x30) is 4 (RIVIERA) and the board is not linked. Its words 0x22D5CC..
+0x22D5D8 (Enable, Ready, Start, Record), score +0x6C8, remain +0x6CC; its
+record is kept at 0x4B3D1C (backup RAM). The debug text "--- Mini Game ---"
+(fn_0004D870) prints them. The port answers yes at the three places the game
+asks fn_0004BDA8 (0x3F650, 0x4D5A0, 0x4D8A4; tools/game_hooks.py).
+
+## Course objects (spectators, cameramen, signs...)
+
+Everything placed along a course that is not part of its scenery models:
+the sprite crowd (SF_NA_*, S_OG_HITO*, SA_W_GUY*), the moving crowd (MM_*),
+cameramen, camera flashes, cones, boards, signs (KANBAN_*), tyre barriers,
+snowmen, animals, birds, the truck... Names in the type table **0xA0824**
+(16 bytes a type: kind 0-4, argument, handler, name pointer).
+
+| Address | What it is |
+|---|---|
+| 0x497CCC | The course's object table, copied from the fixed CROM at the race set-up (Mountain from 0x1002D0, Desert near 0x111E80). 24 bytes an object: u16 type, s16 track point (negative: always on), float x, y, z, u32 attribute, u32 flags (bit 0x8000 = in the scene this frame, 0x2000 = not drawn). Ends with type 0xBB |
+| 0xF54CC / 0xF54D0 | -20.0 / **100.0**: fn_0005D784 puts an object in the scene only between 20 m behind and 100 m ahead of the camera (camera depth), inside the view with 5 m to spare (0xF54D4). OBJECT DISTANCE replaces the 100 (tools/game_hooks.py) |
+| 0xF54DC | 100.0: out of the race (fn_0005D888: attract, replay, podium) the kind-4 objects' distance. OBJECT DISTANCE too |
+
+fn_0005D9F4 runs every frame: the test above for each object, then
+fn_0005D534 draws those with flags & 0xA000 == 0x8000 (per kind; Real3D
+instance nodes from 0x805000 in culling RAM, list 0x804031).
+
+## Collisions (car to car, walls) and the crash sounds
+
+Found for force feedback. The crash sounds are not a hit detector: each has
+a threshold and they come at most once every 61 frames, so light contacts
+and cars rubbing side by side play none. The records below are written
+every frame there is contact.
+
+| Address | What it is |
+|---|---|
+| 0x2248E0 | Car-to-car contact record of player 0 (0x190 bytes a player, 8 players for linked cabinets; fn_00003744(i) returns it). fn_00003B18 runs fn_0000A418 every frame: player against each object of the list 0x225560 (count 0x2242AC; the rival cars, type word 0x4005, among them), fn_0000A1FC per object, fn_0000A0A8 the overlap test |
+| 0x224908 (+0x28) | Contacts this frame, 0..8 (0 without contact; cleared every frame). Seen at 1 for 1-2 frames at a time for a light touch of a rival at the start |
+| 0x22490C (+0x2C) | Contact entries, 32 bytes each: +0 the other object's type word, +8..+0x10 its x, y, z, +0x14..+0x1C the push on the player: the unit vector from the other to the player × its weight (about 0.02 for a rival). So 0x224920 / 0x224928 = the first contact's push x / z (world axes; the side of the hit once turned by the car's heading). The same size whatever the speed: it tells contact and direction, not force |
+| 0x225560 | The list of what the cars collide with this frame (pointers to collision objects: +0 type word, +8..+0x10 x, y, z; count 0x2242AC, reset to 0 once used, the pointers left). The rival cars' (type 0x4005, task 0x33FE8, object at +0x58) and the course's objects': the cones (type 0x4005 too, task fn_00060AC0, object at +0x54; CONE in 0xA0824: the start lines' rows and RIVIERA's mini game), the signs (0x4005, task fn_000635C0, +0x50; KANBAN_*; knocked, a sign plays sound id 0x75 = MIDI A0 14 08, the only one that does) and the tyre barriers (0x4060, task fn_00064204, +0x50). The task's handler is its first word, so an object is told by that. Their pushes go into 0x22F3B8 like a car's: the force feedback matches each contact entry's position to the nearest object here and drops the cones, signs and tyre barriers |
+| 0x22F3B8 / 0x22F3BC | The car pushes summed (×0xEE0F0) into a decaying pair (×0xEE0E8 every frame) by fn_0003239C, then added with the wall pushes to the car's velocity at 0x31C1C |
+| 0x1353D0 | Frames since the last car-hit sound: the sound (ids 0x71..0x74 = MIDI A0 14 04..07, by 0x2242E0 bits 12-15) needs \|push x\| + \|push z\| over the threshold at 0xEE0F8 and this over 60 |
+| 0x2242FC / 0x224310 | Wall push x / z of the player's car this frame (fn_0002F378, the four corners against the road edges; 0 without contact) |
+| 0x2242DC | Corners that hit a wall (bits 1, 2, 4, 8). Written only on a hit: the last hit's, not this frame's |
+| 0x1353D4 | Frames since the last wall-hit sound (ids 0x6D..0x70 = A0 14 00..03 by corner mask, after 0xE6..0xE9 by the push), same 60-frame rule |
+
+The sound ids go through fn_00001788 (table 0xE2C4C, 3 bytes an id), queued
+for the MIDI port by fn_00077AD4 (ring 0x222F44, count 0x223044).
 
 ## Other fields seen (not needed so far)
 

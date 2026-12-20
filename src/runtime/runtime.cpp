@@ -18,23 +18,35 @@
 #include <vector>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <mutex>
 
+#include "disk_writer.h"
 #include "eeprom.h"
 #include "inputs.h"
 #include "wheel.h"
 #include "fns.h"
+#include "game_hooks.h"
+#include "game_ram.h"
 #include "runtime.h"
 #include "drive_board.h"
 #include "wheelkit_host.h"
+#include "ffb_model.h"
 #include "jtag.h"
+#include "link_board.h"
+#include "pad_rumble.h"
 #include "scsi53c810.h"
 #include "../video/tilegen.h"
 #include "../audio/audio_out.h"
 #include "../audio/sound_board.h"
+#include "../video/r3d_dust.h"
 #include "../video/r3d_state.h"
 #include "stats.h"
+#include "telemetry.h"
 #include "options.h"
+
+using namespace game_ram;   // the game's RAM addresses
 
 extern Options g_opt;   // app.cpp: command line and menu settings (DIFFICULTY)
 
@@ -109,9 +121,16 @@ std::atomic<uint64_t> g_game_frames{0};
 // at full speed with nothing on screen: the game appears at the SEGA logo.
 std::atomic<bool> g_boot_skip{false};
 std::atomic<int> g_arcade_entry{0};
+std::atomic<int> g_versus_entry{0};      // a versus from the menu: the run to the linked game's selects, unseen (versus_entry_frame)
+std::atomic<bool> g_versus_auto{false};  // ...and again after each game: the attract never shows
 std::atomic<int> g_debug_jump{-1};
 std::atomic<bool> g_debug_freeze_time{false};
 std::atomic<bool> g_skip_attract{false}, g_game_over_menu{false}, g_in_attract{false};
+std::atomic<bool> g_wants_start{false};
+std::atomic<int> g_car_select{-1};
+std::atomic<bool> g_name_entry{false};
+std::atomic<bool> g_restart_program{false};
+static uint64_t g_boot_from = 0;   // the frame the program (re)started on: the power-on screens' skip gives up 3000 after
 // Menus: the game stands still (and so does its sound) while set. The boot
 // screens still run through first, so Play starts at the SEGA logo.
 std::atomic<bool> g_hold{false};
@@ -119,17 +138,6 @@ std::atomic<bool> g_hold{false};
 // its next frame event (its native stack cannot be unwound) and reports it
 // in g_parked, so the audio can be stopped with nobody pushing samples.
 std::atomic<bool> g_quit{false}, g_parked{false};
-
-double qpc_seconds() {
-    static LARGE_INTEGER freq = [] {
-        LARGE_INTEGER f;
-        QueryPerformanceFrequency(&f);
-        return f;
-    }();
-    LARGE_INTEGER now;
-    QueryPerformanceCounter(&now);
-    return double(now.QuadPart) / double(freq.QuadPart);
-}
 
 namespace {
 
@@ -163,8 +171,11 @@ uint64_t g_dec_irqs = 0;
 [[noreturn]] void exit_from_game_thread(int code);
 uint8_t g_adc_channel = 0;
 Ncr53c810 g_scsi;
-DriveBoard g_drive;   // force feedback board of the joystick (its own Z80)
+DriveBoard g_drive;   // force feedback board of the steering wheel (its own Z80)
 Jtag g_jtag;   // Real3D ASIC IDs, checked at boot on Step 2.1
+}  // namespace (g_link is declared extern in link_board.h)
+LinkBoard g_link;   // the communication board, when this copy is a linked cabinet (--link)
+namespace {
 
 // Time base (TB): the game resets it to 0 and measures delays with it
 uint64_t g_tb_base = 0;
@@ -314,9 +325,8 @@ static uint8_t rtc_read(uint32_t a) {
 
 // Security board (315-5881 crypto chip) at 0xF01A0000. The game reads 112
 // bytes through the data register (0x1C, two bytes per word in its high half,
-// low byte first) and compares them with its copyright text at RAM 0x1B1E80
-// ("===== STAR WARS =====..."); a mismatch prints "not correct" and a screen
-// of numbers (fn_000A3600). The chip decrypts data stored on the board; here
+// low byte first) and compares them with its copyright text at RAM 0x1B1E80;
+// a mismatch prints "not correct" and a screen of numbers (fn_000A3600). The chip decrypts data stored on the board; here
 // it hands back the text the game expects. The first read after the address
 // registers (0x10/0x14) are written returns 0xFFFF.
 static bool g_security_first = true;
@@ -337,6 +347,66 @@ static uint8_t security_read(uint32_t a) {
     if (a < 0xF01A0004) return 0;   // status: ready
     return 0xFF;
 }
+
+// Backup RAM: the board's battery-backed RAM at 0xFE0C0000 (0xF00C0000 here,
+// with a second copy at 0xFE0D0000). The game keeps its records there (the
+// RANKING tables, the race HUD's TOP 3, the best laps and their names;
+// docs/game_ram.md) and reads them back at power on (fn_00076E14). Kept in
+// save/backup.bin from one launch to the next: loaded before the game starts,
+// written once the game has left it alone for a second (or after a minute of
+// writes) and at exit, from the disk writer's thread
+constexpr uint32_t BACKUP_BASE = 0xF00C0000, BACKUP_SIZE = 0x20000;
+std::string g_backup_path;          // empty: not kept (test runs, --replay)
+std::atomic<bool> g_backup_dirty{false};
+uint64_t g_backup_last_write = 0, g_backup_first_write = 0;   // frames, game thread
+
+void backup_ram_write() {
+    g_backup_dirty = false;
+    std::string data(BACKUP_SIZE, '\0');
+    for (uint32_t off = 0; off < BACKUP_SIZE; off += 0x10000) {
+        auto it = g_dev.find((BACKUP_BASE + off) >> 16);
+        if (it != g_dev.end()) memcpy(&data[off], it->second.data(), 0x10000);
+    }
+    disk_replace(g_backup_path, std::move(data));
+}
+
+// Game thread, every vblank
+void backup_ram_frame() {
+    if (g_backup_dirty && (g_frame - g_backup_last_write >= 60 || g_frame - g_backup_first_write >= 3600))
+        backup_ram_write();
+}
+
+// Every byte the game writes to a device (dev_write8)
+void backup_ram_wrote(uint32_t a) {
+    if (a - BACKUP_BASE >= BACKUP_SIZE || g_backup_path.empty()) return;
+    if (!g_backup_dirty) g_backup_first_write = g_frame;
+    g_backup_last_write = g_frame;
+    g_backup_dirty = true;
+}
+
+}  // namespace (backup_ram_load and backup_ram_save are called from app.cpp)
+
+void backup_ram_load(const std::string& path) {
+    g_backup_path = path;
+    std::vector<uint8_t> buf(BACKUP_SIZE);
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return;   // first launch: the game sets up its defaults
+    size_t n = fread(buf.data(), 1, buf.size(), f);
+    fclose(f);
+    if (n != BACKUP_SIZE) {
+        printf("[backup] %s is not a backup RAM image, not loaded\n", path.c_str());
+        return;
+    }
+    for (uint32_t off = 0; off < BACKUP_SIZE; off += 0x10000) memcpy(dev_ptr(BACKUP_BASE + off), &buf[off], 0x10000);
+    printf("[backup] records loaded from %s\n", path.c_str());
+}
+
+// At exit, with the game thread parked (or from the game thread itself)
+void backup_ram_save() {
+    if (g_backup_dirty && !g_backup_path.empty()) backup_ram_write();
+}
+
+namespace {
 
 uint8_t dev_read8(uint32_t a) {
     a = io_addr(a);
@@ -374,14 +444,67 @@ uint8_t dev_read8(uint32_t a) {
         if (g_scsi.read8(a & 0xFF, v)) return v;
     }
     // Network (link) board at 0xC0000000 (Sega Rally 2 can link cabinets): none
-    // here. Read as open bus, the game skips it; read back as RAM it uploads its
-    // program to the board and waits forever at 0x00079424 for it to start
-    if ((a >> 20) == 0xC00) return 0xFF;
+    // unless this copy is a linked cabinet (--link, link_board.h). Read as open
+    // bus, the game skips it; read back as RAM it uploads its program to the
+    // board and waits forever at 0x00079424 for it to start
+    if ((a >> 20) == 0xC00) return g_link.active() ? g_link.read8(a) : 0xFF;
     return *dev_ptr(a);
+}
+
+// A versus on one PC: both copies play the race's sounds, so when the cars are
+// close both co-drivers say the same call at nearly the same time. The spoken
+// calls are the sound commands a0 17 xx (the first word and the announcer), a0 18 xx
+// (right-hand calls) and a0 19 xx (left-hand ones) (table 0xE2C4C, three MIDI bytes
+// per sound; fn_00001788 sends them). Such a message is held until its three bytes
+// are in, then LinkBoard::claim_call says whether it is said, said once (the other
+// copy said the same just now) or said quieter (the other copy is still talking)
+static void midi_out(uint8_t v) {
+    static uint8_t held[3];
+    static int n_held = 0;
+    static uint32_t said_once = 0, quieter = 0;
+    if (!g_opt.player || !g_link.active()) {
+        g_sound.midi_write(v);
+        return;
+    }
+    auto flush = [&] {
+        for (int i = 0; i < n_held; i++) g_sound.midi_write(held[i]);
+        n_held = 0;
+    };
+    if (v & 0x80) {   // a new message
+        flush();
+        if (v == 0xA0) held[n_held++] = v;
+        else g_sound.midi_write(v);
+        return;
+    }
+    if (n_held == 0) {
+        g_sound.midi_write(v);
+        return;
+    }
+    held[n_held++] = v;
+    if (n_held == 2 && (v < 0x17 || v > 0x19)) flush();   // not a spoken call
+    if (n_held < 3) return;
+    const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch()).count());
+    switch (g_link.claim_call(uint16_t(held[1] << 8 | held[2]), now_ms)) {
+    case LinkBoard::Call::Skip:
+        n_held = 0;
+        if (++said_once % 20 == 1) printf("[versus] the co-driver: a call the other player's said just now, said once (%u)\n", unsigned(said_once));
+        return;
+    case LinkBoard::Call::Quiet:
+        g_sound.quiet_next(0.3f, 2.0f);
+        if (++quieter % 20 == 1) printf("[versus] the co-driver: a call while the other player's talks, quieter (%u)\n", unsigned(quieter));
+        break;
+    case LinkBoard::Call::Say: break;
+    }
+    flush();
 }
 
 void dev_write8(uint32_t a, uint8_t v) {
     a = io_addr(a);
+    if ((a >> 20) == 0xC00 && g_link.active()) {
+        g_link.write8(a, v);
+        return;
+    }
     if (a >= 0xF01A0010 && a < 0xF01A0018) { g_security_first = true; g_security_pos = 0; }
     if ((a >> 8) == 0xC20000) {   // Real3D DMA registers
         if (a == 0xC200000D) {   // IRQ acknowledge
@@ -401,13 +524,34 @@ void dev_write8(uint32_t a, uint8_t v) {
     if (a == 0xF1180010) g_irq_state &= ~v;   // tilegen IRQ acknowledge register (LE low byte)
     if (a == 0xF0080000) {   // MIDI byte to the sound board
         g_irq_state &= ~0x40;
-        g_sound.midi_write(v);
+        midi_out(v);   // (a versus: one co-driver at a time)
+        {   // the commands, 3 bytes each, for the force feedback (the game's collision sounds)
+            static uint8_t msg[3];
+            static int n = 3;
+            if (v & 0x80) msg[0] = uint8_t(v), n = 1;
+            else if (n < 3) msg[n++] = uint8_t(v);
+            if (n == 3 && (msg[0] & 0x80)) ffb_game_sound(msg[0], msg[1], msg[2]), msg[0] = 0;
+        }
+        // Debugging aid: SR2_MIDI_LOG=file writes the bytes, a line per frame
+        // with the select step (0x22435C) and the round (0x22CF48)
+        static FILE* midi_log = getenv("SR2_MIDI_LOG") ? fopen(getenv("SR2_MIDI_LOG"), "w") : nullptr;
+        static uint64_t midi_frame = ~0ull;
+        if (midi_log) {
+            if (g_frame != midi_frame) {
+                midi_frame = g_frame;
+                fprintf(midi_log, "\n%llu step %d round %d:", (unsigned long long)g_frame, int32_t(rd32(SELECT_STEP)),
+                        int32_t(rd32(G_ROUND)));
+                fflush(midi_log);
+            }
+            fprintf(midi_log, " %02x", v);
+        }
     }
     if (a == 0xF0080004) {
         g_midi_ctrl = v;
         if (!(v & 0x20)) g_irq_state &= ~0x40;
     }
     if (a == 0xF0040000) g_eeprom.write_pins(v);
+    backup_ram_wrote(a);
     if (a == 0xF004003C) g_adc_channel = v & 7;
     *dev_ptr(a) = v;
     if (a == 0xF0C00CFF)
@@ -710,7 +854,7 @@ DWORD WINAPI game_thread(LPVOID) {
     // above 0x00070000 (error 0x10 on the LEDs otherwise)
     c.spr[287] = 0x00071202;
     g_drive.init(g_drive_rom);
-    if (g_drive_rom.empty()) printf("No force feedback board program (epr-21119): the game will stop at FAILED FEEDBACK LEVER\n");
+    if (g_drive_rom.empty()) printf("No force feedback board program (epr-20512): the game may stop at its board check\n");
     // Test switches left set in the console (set SR2_...=1) change the game
     // in ways that look like bugs later on: listed, so a log shows them
     if (char** env = _environ)
@@ -964,7 +1108,27 @@ void video_snapshot() {
 
 double g_wait_seconds = 0;   // time spent waiting since the last frame event (game thread only)
 
-// Keeps the game at the original speed (vblank at FRAME_HZ)
+}  // namespace
+
+// SYNC TO MONITOR (runtime.h): the refreshes app.cpp counts, and the next one
+// the game waits for while g_sync_monitor is set
+std::atomic<bool> g_sync_monitor{false};
+static std::mutex g_refresh_mutex;
+static std::condition_variable g_refresh_cv;
+static uint64_t g_refreshes = 0;
+
+void game_refresh_tick() {
+    {
+        std::lock_guard<std::mutex> lock(g_refresh_mutex);
+        g_refreshes++;
+    }
+    g_refresh_cv.notify_one();
+}
+
+namespace {
+
+// Keeps the game at the original speed (vblank at FRAME_HZ); with SYNC TO
+// MONITOR, one frame per refresh of the monitor instead
 void pace_frame() {
     double wait_from = qpc_seconds();
     struct Done {   // whichever way pace_frame returns, the wait is counted
@@ -972,6 +1136,26 @@ void pace_frame() {
         ~Done() { g_wait_seconds += qpc_seconds() - from; }
     } done{wait_from};
     LARGE_INTEGER now;
+    static uint64_t refresh_used = 0;   // the refresh the last frame went with
+    {
+        std::unique_lock<std::mutex> lock(g_refresh_mutex);
+        if (g_sync_monitor) {
+            // The next refresh, or on by the clock after two missed (a window being
+            // dragged, a stage loading: the game goes on as before). Refreshes that
+            // went by while the game was busy are not caught up
+            bool refreshed = g_refresh_cv.wait_for(lock, std::chrono::milliseconds(35),
+                                                   [] { return g_refreshes > refresh_used || !g_sync_monitor || g_quit; });
+            refresh_used = g_refreshes;
+            if (refreshed && g_sync_monitor) {
+                lock.unlock();
+                // The own clock follows, to go back to it (SYNC off, focus lost) without catching up
+                QueryPerformanceCounter(&now);
+                g_start_time.QuadPart = now.QuadPart - LONGLONG(double(g_frame) / FRAME_HZ * double(g_qpf.QuadPart));
+                return;
+            }
+        }
+        refresh_used = g_refreshes;
+    }
     QueryPerformanceCounter(&now);
     double target = double(g_frame) / FRAME_HZ;
     double elapsed = double(now.QuadPart - g_start_time.QuadPart) / double(g_qpf.QuadPart);
@@ -991,6 +1175,8 @@ ULONGLONG g_boot_ms = GetTickCount64();
 // Exit from the game thread itself: nothing else pushes audio, so it is
 // stopped here before the process goes away
 [[noreturn]] void exit_from_game_thread(int code) {
+    g_link.close();   // (linked cabinets: the others see this one leave at once)
+    backup_ram_save();
     stats_save();   // runs that end here (--frames, --headless) keep what they counted
     fflush(stdout);
     g_audio.stop();
@@ -1022,10 +1208,9 @@ bool g_fast_idle = false;
 // current and runs its init (table 0xEDAF0, 12 bytes an entry), then its
 // frame function every frame. The credit / START screen counts its steps at
 // 0x22436C: 1 a credit taken, 4 once START is taken and SELECT GAME comes up
-constexpr uint32_t SR2_SEQUENCE = 0x22D618, SR2_SEQUENCE_NEXT = 0x22D61C, SR2_START_STEP = 0x22436C;
 
 static bool in_attract() {
-    return int32_t(rd32(SR2_SEQUENCE)) != 1;
+    return int32_t(rd32(SEQUENCE)) != 1;
 }
 
 // The game's selects keep their state at 0x224320 (set up by 0x00046160):
@@ -1036,8 +1221,10 @@ static bool in_attract() {
 // its carousel has a cursor of its own), the car (+0x04: the SELECT CAR cursor,
 // an index into the model table at 0xF1F00) and the transmission (+0x14: 0
 // automatic, 1 manual). The race is set up from them (0x00046AAC)
-constexpr uint32_t SR2_SELECT_STEP = 0x22435C, SR2_SELECT_MODE = 0x22432C, SR2_SELECT_COURSE = 0x224328,
-                   SR2_SELECT_CAR = 0x224324, SR2_SELECT_GEARS = 0x224334;
+
+// DEBUG's FOREST (course 4): SELECT COURSE's fifth card (game_hooks.cpp),
+// there when FOREST is on
+constexpr int DEBUG_FOREST = 4;
 
 // DEBUG (menu): from SELECT GAME on to a practice race of the course, car and
 // transmission asked for, unseen. Each select gets its choice written and the
@@ -1046,12 +1233,14 @@ constexpr uint32_t SR2_SELECT_STEP = 0x22435C, SR2_SELECT_MODE = 0x22432C, SR2_S
 static bool debug_jump_frame(uint64_t from) {
     stats_game_cheated();   // a race jumped to: no records
     int choice = g_debug_jump;
-    uint32_t course = uint32_t(choice & 0xF) & 3, car = uint32_t(choice >> 4 & 0xF) & 7, gears = uint32_t(choice >> 8 & 1);
+    const bool forest = (choice & 0xF) == DEBUG_FOREST && sr2_cards() > DEBUG_FOREST;
+    uint32_t course = forest ? DEBUG_FOREST : uint32_t(choice & 0xF) & 3, car = uint32_t(choice >> 4 & 0xF) & 7,
+             gears = uint32_t(choice >> 8 & 1);
     Inputs& p = g_inputs;
-    int32_t step = int32_t(rd32(SR2_SELECT_STEP));
+    int32_t step = int32_t(rd32(SELECT_STEP));
     auto finish = [&](const char* why) {
-        printf("[debug] %s: step %d after %llu frames (course %u car %u gears %u)\n", why, step,
-               (unsigned long long)(g_frame - from), course, car, gears);
+        printf("[debug] %s: step %d after %llu frames (course %u%s car %u gears %u)\n", why, step,
+               (unsigned long long)(g_frame - from), course, forest ? " = FOREST" : "", car, gears);
         p.accel = 0;
         g_debug_jump = -1;
         return true;
@@ -1059,10 +1248,10 @@ static bool debug_jump_frame(uint64_t from) {
     if (g_frame - from > 12000) return finish("gave up");
     if (step >= 17) return finish("racing");
     static const bool champ = getenv("SR2_DEBUG_CHAMP") != nullptr;   // testing aid: the championship (16 cars) instead
-    if (step <= 3) wr32(SR2_SELECT_MODE, champ ? 0 : 1);   // practice
-    if (step > 6) wr32(SR2_SELECT_COURSE, course);
-    if (step > 6) wr32(SR2_SELECT_CAR, car);
-    if (step > 9) wr32(SR2_SELECT_GEARS, gears);
+    if (step <= 3) wr32(SELECT_MODE, champ ? 0 : 1);   // practice
+    if (step > 6) wr32(SELECT_COURSE, course);
+    if (step > 6) wr32(SELECT_CAR, car);
+    if (step > 9) wr32(SELECT_GEARS, gears);
     p.accel = (g_frame - from) % 40 < 6 ? 0xFF : 0;   // the pedal confirms
     return false;
 }
@@ -1073,21 +1262,20 @@ static bool debug_jump_frame(uint64_t from) {
 // +0x0C the time the next start sets it to.
 // DEBUG (menu): TIME INFINITE holds the time left at the most it has been
 // while the clock runs (a checkpoint's extension still adds to it)
-constexpr uint32_t SR2_CLOCK_STATE = 0x22CF84, SR2_CLOCK_LEFT = 0x22CF88;
 
 static void debug_time_frame() {
     static uint32_t held = 0;
-    if (!g_debug_freeze_time || in_attract() || rd32(SR2_CLOCK_STATE) != 2) {
+    if (!g_debug_freeze_time || in_attract() || rd32(G_CLOCK) != 2) {
         held = 0;
         return;
     }
-    uint32_t left = rd32(SR2_CLOCK_LEFT);
+    uint32_t left = rd32(G_LEFT);
     if (left > 0x7FFFFFFF) return;
     if (left >= held) {
         if (!held) stats_game_cheated();   // a race with no end: no records
         held = left;
     } else {
-        wr32(SR2_CLOCK_LEFT, held);
+        wr32(G_LEFT, held);
     }
 }
 
@@ -1115,7 +1303,7 @@ static bool arcade_entry_frame() {
     bool attract = in_attract();
     if (g_arcade_entry == 3) {
         from = g_frame, select_at = 0;
-        if (g_debug_jump >= 0 && !attract && int32_t(rd32(SR2_SELECT_STEP)) == 3 && rd32(SR2_START_STEP) == 4) {
+        if (g_debug_jump >= 0 && !attract && int32_t(rd32(SELECT_STEP)) == 3 && rd32(START_STEP) == 4) {
             // DEBUG with the game waiting at SELECT GAME (behind the menu): on from there
             g_arcade_entry = 2;
             select_at = g_frame;
@@ -1124,14 +1312,14 @@ static bool arcade_entry_frame() {
             clear_text_layers();
             g_arcade_entry = 2;
         } else {
-            wr32(SR2_SEQUENCE_NEXT, 0);   // the attract, entered as the game does after a game over
+            wr32(SEQUENCE_NEXT, 0);   // the attract, entered as the game does after a game over
             g_arcade_entry = 4;
         }
     }
     if (g_arcade_entry == 4) {
         coin = start = false;
         // the attract itself (0), not the restart on the way to it (-1)
-        if (int32_t(rd32(SR2_SEQUENCE)) != 0 && g_frame - from < 12000) return false;
+        if (int32_t(rd32(SEQUENCE)) != 0 && g_frame - from < 12000) return false;
         printf("[play] back in the attract after %llu frames\n", (unsigned long long)(g_frame - from));
         clear_text_layers();
         g_arcade_entry = 1;
@@ -1148,7 +1336,7 @@ static bool arcade_entry_frame() {
         return false;
     }
     uint64_t k = (t - settle) % 60;
-    bool taken = !attract && start_pressed && rd32(SR2_START_STEP) == 4;
+    bool taken = !attract && start_pressed && rd32(START_STEP) == 4;
     if (!select_at && !taken && t < 9000) {   // (once at SELECT GAME, the start step is the past)
         coin = attract && k < 6;      // a credit (the attract takes it at any point)
         start = !attract && k >= 30 && k < 36;
@@ -1170,6 +1358,51 @@ static bool arcade_entry_frame() {
     return true;
 }
 
+// A versus from the menu (PLAY > 2 PLAYERS; app.cpp): each copy of the program
+// goes by itself from its start to the linked game's first select, unseen and
+// muted like the run to SELECT GAME above. Once the link runs and the attract
+// is on, coins go in (in a linked game a coin is the entry: the other cabinets
+// join it); the run ends at SELECT COURSE, or a while after the game took the
+// coin if that step never shows
+static bool versus_entry_frame() {
+    static uint64_t entered_at = 0;
+    static bool booted = false;   // past the power-on screens (sequence -1), where the attract's 0 also shows at first
+    Inputs& in = g_inputs;
+    in.accel = in.brake = 0;
+    in.start[0] = false;
+    static uint64_t waiting_from = 0;   // this copy at the selects, the other one not yet
+    const int32_t seq = int32_t(rd32(SEQUENCE));
+    if (seq != 0) booted = true;
+    if (seq != 1) {   // not in a game yet: a coin a second while the attract (0) is on and the link runs
+        entered_at = waiting_from = 0;
+        g_link.set_entered(false);
+        in.coin[0] = booted && seq == 0 && g_link.state() == LinkBoard::State::Ready && g_frame % 60 < 6;
+        return false;
+    }
+    in.coin[0] = false;
+    if (!entered_at) {
+        entered_at = g_frame;
+        printf("[versus] the linked game took the coin (frame %llu)\n", (unsigned long long)g_frame);
+    }
+    const bool select = int32_t(rd32(SELECT_STEP)) >= 6;
+    if (!select && g_frame - entered_at < 900) return false;
+    if (!waiting_from) {
+        waiting_from = g_frame;
+        g_link.set_entered(true);
+        printf("[versus] %s (frame %llu)\n", select ? "at the linked game's selects" : "the selects did not show: on as it is",
+               (unsigned long long)g_frame);
+    }
+    // Both players come in together: the picture, the sound and the controls of each copy
+    // only once every copy is at the selects (still unseen, muted and without controls meanwhile)
+    const bool all = g_link.all_entered();
+    if (!all && g_frame - waiting_from < 600) return false;
+    printf("[versus] %s: in (frame %llu, %llu frames after this copy)\n",
+           all ? "every player at the selects" : "the other player not at the selects after 10 s",
+           (unsigned long long)g_frame, (unsigned long long)(g_frame - waiting_from));
+    g_versus_entry = 0;
+    return true;
+}
+
 // The attract never shows with the menu on: a game that ends (the game over,
 // or the name entry of a ranked time) goes back to the attract (sequence 0).
 // On that frame, before its picture is taken, the run on to SELECT GAME
@@ -1177,7 +1410,7 @@ static bool arcade_entry_frame() {
 static void attract_guard_frame() {
     static bool was = true;
     static int32_t seq_was = 0;
-    int32_t seq = int32_t(rd32(SR2_SEQUENCE));
+    int32_t seq = int32_t(rd32(SEQUENCE));
     // Back to power on (-1): the program restarted, as on leaving the TEST
     // menu: the SEGA logo and the attract would follow, so the same as a game over
     bool restarted = seq == -1 && seq_was != -1;
@@ -1186,6 +1419,15 @@ static void attract_guard_frame() {
     bool attract = seq != 1;
     bool ended = (!was && attract) || restarted;
     was = attract;
+    if (ended && g_versus_auto && !g_boot_skip) {   // a versus from the menu: straight to the next linked game
+        printf("[versus] the game is over: on to the next one, unseen (frame %llu)\n", (unsigned long long)g_frame);
+        g_boot_skip = g_fast_idle = true;
+        g_boot_from = g_frame;
+        g_sound.set_dsp_enabled(false);
+        g_sound.set_muted(true);
+        g_versus_entry = 1;
+        return;
+    }
     if (!ended || !g_skip_attract || g_arcade_entry || g_boot_skip) return;
     printf("[play] the game is over: back to the menu, on to SELECT GAME unseen (frame %llu)\n",
            (unsigned long long)g_frame);
@@ -1196,33 +1438,41 @@ static void attract_guard_frame() {
     g_game_over_menu = true;
 }
 
-// The wheel's force feedback as gamepad rumble: the drive board drives two
-// motors (0x7F = no force). Their slow part is the spring that holds the
-// wheel to the middle (it follows the wheel); the quick changes on top are
-// the game's jolts and shakes (bumps, crashes), kept for the pads
-// (app_input.cpp). SR2_FFB_LOG prints the motors as they change
+// The wheel's force feedback, from what the game asks of the drive board's
+// servo (drive_board.cpp): a force that turns the wheel, and a vibration.
+// For the pads its vibration and the quick changes of the force (bumps)
+// above its slow part are a small part of their rumble (pad_rumble.cpp). Outside
+// the races the game stops the motor, so nothing pulls the wheel then.
+// SR2_FFB_LOG prints them as they change
 static void ffb_frame() {
     static const bool log = getenv("SR2_FFB_LOG") != nullptr;
-    static float slow[2] = {0, 0};
-    static int last[2] = {-1, -1};
-    int m[2] = {g_drive.motor_x(), g_drive.motor_y()};
-    float shake = 0;
-    for (int a = 0; a < 2; a++) {
-        float f = float(m[a] - 0x7F);
-        slow[a] += 0.2f * (f - slow[a]);
-        shake = std::max(shake, std::fabs(f - slow[a]) / 128.0f);
-    }
-    if (log && (m[0] != last[0] || m[1] != last[1]))
-        printf("[ffb] frame %llu  x %02X y %02X  shake %.2f  wheel %d\n", (unsigned long long)g_frame, m[0], m[1], shake,
-               int(g_inputs.steer));
-    last[0] = m[0], last[1] = m[1];
-    float was = g_ffb_shake.load();
-    if (shake > was) g_ffb_shake = shake;
-    // A steering wheel's force feedback (wheel.cpp): the motor as a force,
-    // 0x80 = none, smoothed over a few frames
+    static float slow = 0;
+    float f = g_drive.force(), vib = g_drive.vibration();
+    slow += 0.2f * (f - slow);
+    float shake = std::max(vib, std::fabs(f - slow));
+    static float last_f = 2, last_vib = -1;
+    if (log && (f != last_f || vib != last_vib))
+        printf("[ffb] frame %llu  reg %02X = %02X  force %+.2f  vibration %.2f  shake %.2f  wheel %d\n",
+               (unsigned long long)g_frame, g_drive.reg(), g_drive.value(), f, vib, shake, int(g_inputs.steer));
+    last_f = f, last_vib = vib;
+    // A steering wheel (wheel.cpp), smoothed over a few frames, with the sign
+    // it had when this was the motor byte read as a level (0x40, a force to
+    // the right, gave -0.5); ffb_invert in wheel.ini turns it round
     static float force = 0;
-    force += 0.5f * ((float(m[0]) - 128.0f) / 128.0f - force);
-    wheel_set_force(std::clamp(force, -1.0f, 1.0f), shake);
+    force += 0.5f * (-f - force);
+    // FFB MODE ENHANCED: in a race, the force worked out from the car
+    // (ffb_model.cpp) instead, with the board's vibration kept as a shake for
+    // wheels that only rumble (not in the attract demo, as the pad's rumble)
+    FfbOut model;
+    if (!wheelkit_on() && wheel_ffb_enhanced() &&   // (Wheelkit drives the force itself)
+         ffb_model_frame(wheel_ffb_tuning(), model, g_frame, g_in_attract)) {
+        wheel_set_force(std::clamp(-model.force, -1.0f, 1.0f), std::max(0.5f * shake, model.shake));
+        wheel_set_damper_load(model.load);   // (the damper gone in the air)
+    } else {
+        wheel_set_force(std::clamp(force, -1.0f, 1.0f), shake);
+        wheel_set_damper_load(1.0f);
+    }
+    pad_rumble_frame(std::min(1.0f, shake * 2.5f), g_in_attract);
     wheelkit_game_frame();
 }
 
@@ -1237,6 +1487,7 @@ void rt_event(Ctx& c) {
             g_drive.set_stick(uint8_t(g_inputs.steer), 0x80);
             g_drive.run_frame();
             ffb_frame();
+            g_link.frame();   // (linked cabinets: waits here for the others' frame)
             g_frame++;
             g_frame_start = g_next_phase;
             tilegen_dump_frame(g_frame);
@@ -1295,16 +1546,33 @@ void rt_event(Ctx& c) {
                 // the EEPROM keeps the operator's own setting
                 const int d = g_opt.difficulty;
                 constexpr uint32_t kSettings = 0x4A9D18, kMask = 0x00380000;
-                if (d >= 0 && d <= 4) {
-                    uint32_t w = rd32(kSettings);
-                    uint32_t want = (w & ~kMask) | (uint32_t(d) << 19);
-                    if (w != want) wr32(kSettings, want);
+                uint32_t w = rd32(kSettings), want = w;
+                if (d >= 0 && d <= 4) want = (want & ~0x00380000u) | (uint32_t(d) << 19);
+                // LINK TYPE (bits 22-25) of a linked cabinet: its place on the link (--link)
+                if (g_link.active()) want = (want & ~0x03C00000u) | (uint32_t(g_link.link_type()) << 22);
+                // PLAY's race set-up, the same way: GAME MODE (0 NORMAL, 1 SPECIAL), DEFAULT VIEW
+                // (0 DRIVER, 1 BEHIND), SPEED (0 MPH, 1 KM/H), each one bit of that word
+                auto bit = [&](int v, uint32_t mask) {
+                    if (v >= 0) want = v ? want | mask : want & ~mask;
+                };
+                bit(g_opt.game_mode, 0x00000020);
+                bit(g_opt.default_view, 0x00040000);
+                bit(g_opt.speed_kmh, 0x00002000);
+                if (w != want) wr32(kSettings, want);
+                // DEFAULT VIEW is copied into the game's structure when a credit starts the
+                // game (0x2C7D4: +0x20, 0xC9 DRIVER, 0xCA BEHIND), before SELECT GAME, where
+                // PLAY finds it already: written there too while the selects are on
+                // (GAME MODE is read at the race set-up, 0x46AAC: the bit is enough)
+                const int32_t step = int32_t(rd32(SELECT_STEP));
+                if (g_opt.default_view >= 0 && !in_attract() && step >= 3 && step < 15) {
+                    const uint32_t view = g_opt.default_view ? 0xCA : 0xC9;
+                    if (rd32(0x22CF34) != view) wr32(0x22CF34, view);
                 }
 #ifdef SR2_WHEELKIT
                 // The new credit must have picked the same time table as the operator settings.
                 static bool checked_credit = false;
-                if (in_attract() || rd32(SR2_SELECT_STEP) != 17) checked_credit = false;
-                else if (!checked_credit && wheelkit_on() && rd32(SR2_CLOCK_STATE) == 2) {
+                if (in_attract() || rd32(SELECT_STEP) != 17) checked_credit = false;
+                else if (!checked_credit && wheelkit_on() && rd32(G_CLOCK) == 2) {
                     checked_credit = true;
                     const int arcade = int((rd32(kSettings) & kMask) >> 19);
                     const int latched = int(rd32(0x22CF18));
@@ -1317,6 +1585,15 @@ void rt_event(Ctx& c) {
                     wheelkit_note(line);
                 }
 #endif
+            }
+            {   // FREE PLAY (EXPERIENCE ARCADE ORIGINAL, its pause menu): bit 0x00200000 of the COIN
+                // ASSIGNMENTS word, the EEPROM's copy in RAM the game reads (0x4A9D10: the credit
+                // checks at 0x1958, 0x2CAF8...; the test menu edits a copy of it at 0x222CC4).
+                // Only the RAM copy, as DIFFICULTY: the EEPROM keeps the operator's own setting
+                constexpr uint32_t kCoins = 0x4A9D10, kFreePlay = 0x00200000;
+                const int f = g_opt.free_play;
+                uint32_t w = rd32(kCoins);
+                if (f >= 0 && bool(w & kFreePlay) != bool(f)) wr32(kCoins, f ? w | kFreePlay : w & ~kFreePlay);
             }
             {   // SR2_POKE=ADDR=VALUE[@FROM[-TO]],...: a RAM word written every frame (from that frame on, or
                 // up to TO; finding the game's state, testing the achievements)
@@ -1347,6 +1624,30 @@ void rt_event(Ctx& c) {
                 for (const Poke& p : pokes)
                     if (g_frame >= p.from && g_frame <= p.to) wr32(p.addr, p.value);
             }
+            if (g_link.active()) {   // debugging aid: SR2_LINK_LOG=1, the game's own link state whenever it changes
+                static const bool log = getenv("SR2_LINK_LOG") != nullptr;
+                // The board's error (0 none), cabinets and this one's number as the game counted them
+                // (0x79560); main sequence, phase, select step, mode, round, cars, car status, race
+                // result (docs/game_ram.md); the game's link structure (0x22EE24: +0, +4, +8, +0xC, +0x78, +0x7C)
+                static const uint32_t words[] = {0x22318C, 0x223190, 0x223194, 0x22D618, 0x22D624, 0x22435C,
+                                                 0x22CF14, 0x22CF48, 0x225A18, 0x22CF80, 0x22D630, 0x22EE24,
+                                                 0x22EE28, 0x22EE2C, 0x22EE30, 0x22EE9C, 0x22EEA0};
+                constexpr int N = int(sizeof words / sizeof words[0]);
+                static uint32_t was[N];
+                static bool first = true;
+                bool changed = first;
+                for (int i = 0; log && i < N; i++) {
+                    uint32_t v = rd32(words[i]);
+                    if (v != was[i]) changed = true, was[i] = v;
+                }
+                if (log && changed) {
+                    first = false;
+                    printf("[link] frame %llu game:", (unsigned long long)g_frame);
+                    for (int i = 0; i < N; i++) printf(" %X", was[i]);
+                    printf("\n");
+                    fflush(stdout);
+                }
+            }
             {   // SR2_RAM_DUMPS=F1,F2,...: the RAM to out/ram_F.bin on those frames (finding the game's state)
                 static std::vector<uint64_t> dumps = [] {
                     std::vector<uint64_t> v;
@@ -1369,9 +1670,29 @@ void rt_event(Ctx& c) {
             debug_time_frame();
             attract_guard_frame();   // before the frame's picture is taken
             g_in_attract = in_attract();
+            {
+                bool wants = in_attract() || rd32(START_STEP) != 4;
+                if (wants != g_wants_start.exchange(wants))
+                    printf("[play] %s START (frame %llu)\n", wants ?"waits for" : "past", (unsigned long long)g_frame);
+            }
+            {
+                int car = !in_attract() && int32_t(rd32(SELECT_STEP)) == 9 ? int(rd32(SELECT_CAR) & 7) : -1;
+                if (car != g_car_select.exchange(car) && car >= 0)
+                    printf("[select] car %d (frame %llu)\n", car, (unsigned long long)g_frame);
+                bool name = !in_attract() && int32_t(rd32(SELECT_STEP)) == 15 && rd32(NAME_DONE) != 3;
+                if (name != g_name_entry.exchange(name))
+                    printf("[select] name entry %s (frame %llu)\n", name ? "on" : "off", (unsigned long long)g_frame);
+            }
             stats_frame();
+            backup_ram_frame();
+            telemetry_frame(g_opt.telemetry, g_opt.telemetry_format, g_opt.telemetry_port);
+            // The course of the race being run (round = course id + 6 x kind: championship,
+            // practice, attract; docs/game_ram.md): 5 is SWEDISH, the Snowy course
+            r3d_set_sr2_snowy(int32_t(rd32(G_ROUND)) % 6 == 5);
             video_snapshot();
-            bool boot_done = g_arcade_entry ? arcade_entry_frame() : (g_frame % 4 == 0 && boot_logo_up()) || g_frame > 3000;
+            bool boot_done = g_arcade_entry ? arcade_entry_frame()
+                             : g_versus_entry ? versus_entry_frame()
+                             : (g_frame % 4 == 0 && boot_logo_up()) || g_frame > g_boot_from + 3000;
             if (g_boot_skip && boot_done) {
                 g_boot_skip = g_fast_idle = false;
                 g_sound.set_dsp_enabled(true);
@@ -1451,6 +1772,21 @@ void rt_event(Ctx& c) {
         }
     }
     schedule(c);
+    // ARCADE ORIGINAL's CREDIT changed (FREE PLAY / COIN): once the game is in its
+    // attract, the program restarts as on a cabinet whose operator changed the coin
+    // settings (as leaving the TEST menu does: exception() above), from its SEGA logo.
+    // Applied live, the attract wrote CREDIT 0 over FREE PLAY without clearing it
+    if (g_restart_program && !g_in_irq && !g_boot_skip && in_attract()) {
+        g_restart_program = false;
+        g_boot_skip = g_fast_idle = true;   // the power-on screens unseen, as at launch
+        g_boot_from = g_frame;
+        g_sound.set_dsp_enabled(false);
+        g_sound.set_muted(true);
+        printf("[play] CREDIT changed: the program restarts (frame %llu)\n", (unsigned long long)g_frame);
+        // 0x0: the program's own start, where leaving the TEST menu goes (0x4C enters the
+        // TEST menu first; writing the power-on sequence, -1, leaves the game stuck)
+        throw WarmRestart{0x0};
+    }
 }
 
 uint32_t rt_mfspr(Ctx& c, uint32_t spr) {
